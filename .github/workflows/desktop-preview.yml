@@ -50,20 +50,9 @@ jobs:
       - name: Linux smoke tests
         if: matrix.os == 'linux' && matrix.arch == 'amd64'
         run: go test ./...
-      - name: Host coturn relay smoke test
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y coturn
-          sudo systemctl stop coturn || true
-          export GHOST_TEST_RELAY_IP="$(ip -4 route get 1.1.1.1 | sed -n 's/.*src \([^ ]*\).*/\1/p' | head -1)"
-          test -n "$GHOST_TEST_RELAY_IP"
-          go test -v ./internal/chat -run TestHostCoturnRelay -count=1 -timeout=90s
-      - name: Windows TUI unit tests
+      - name: Windows WebRTC, relay and TUI tests
         if: matrix.os == 'windows'
-        run: go test ./cmd/tui
+        run: go test ./internal/chat ./cmd/tui
       - name: Build Linux
         if: matrix.os == 'linux'
         env:
@@ -144,61 +133,22 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: v1.6.0-preview.6
+      RELEASE_TAG: v1.6.0-preview.7
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
       - uses: actions/download-artifact@v4
         with:
           path: release
           merge-multiple: true
-      - name: Publish clean root and remove obsolete history
+      - name: Publish
         shell: bash
         run: |
           set -euo pipefail
-          target="$GITHUB_SHA"
-          if [ -f .github/history-reset-once ]; then
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git rm .github/history-reset-once
-            go mod tidy
-            git add go.mod go.sum
-            tree="$(git write-tree)"
-            target="$(git commit-tree "$tree" -m 'Initial commit: configurable discovery and host-managed TURN')"
-            test "$(git rev-list --count "$target")" = 1
-            git push --force-with-lease="refs/heads/main:$GITHUB_SHA" origin "$target:refs/heads/main"
-            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$target"
-            echo "Clean root pushed: $target"
-            # Remove the old release assets and all tags that retain prior commits.
-            while IFS= read -r tag; do
-              [ -z "$tag" ] && continue
-              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
-            done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
-            while IFS= read -r ref; do
-              [ -z "$ref" ] && continue
-              git push origin ":$ref"
-            done < <(git ls-remote --tags --refs origin | cut -f2)
-          fi
           cd release
           sha256sum Ghost-GUI-* Ghost-TUI-* > SHA256SUMS.txt
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists.'
           else
-            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$target" --title 'Ghost v1.6.0-preview.6 — Configurable discovery and host TURN' --prerelease --notes 'Standalone desktop/TUI/CLI. Configure your own TLS discovery endpoint on first run. Host-managed coturn relay fallback with per-room credentials. Direct WebRTC remains available. Public reachability and desktop testing remain necessary.'
-          fi
-          # Old workflow artifacts may contain obsolete embedded defaults.
-          if [ "$target" != "$GITHUB_SHA" ]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" --jq '.workflow_runs[].id' | while read -r id; do
-              if [ "$id" != "$GITHUB_RUN_ID" ]; then
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" || echo "Could not remove prior workflow run $id"
-              fi
-            done
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.7 — Embedded TURN' --prerelease --notes 'Standalone desktop/TUI/CLI with configurable TLS discovery and embedded Pion TURN. No external TURN executable required. Direct ICE remains available. Public reachability and physical desktop tests remain necessary.'
           fi

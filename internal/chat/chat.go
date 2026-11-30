@@ -312,14 +312,14 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  if host {
   relay,err:=startHostTURN(ctx,stun)
   if err!=nil {
-   if mode:=os.Getenv("GHOST_TURN_MODE");mode=="native"||mode=="docker"{return err}
+   if mode:=os.Getenv("GHOST_TURN_MODE");strings.EqualFold(mode,"embedded"){return err}
    fmt.Fprintln(os.Stderr,"TURN unavailable; trying direct ICE:",err)
   } else if relay!=nil {
    hostedRelay=relay
    defer relay.Close()
    offer.Relay=&relay.remote
    relays=append(relays,relay.local.ice())
-   fmt.Fprintln(os.Stdout,"Host TURN started; relay available when its ports are reachable.")
+   fmt.Fprintln(os.Stdout,"Embedded Pion TURN started; relay available when its ports are reachable.")
   }
  } else {
   raw,err:=waitSignal(ctx,d,room,"o");if err!=nil{return err}

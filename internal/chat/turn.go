@@ -6,24 +6,21 @@ import (
  "encoding/hex"
  "errors"
  "fmt"
- "io"
  "net"
  "os"
- "os/exec"
- "runtime"
  "strconv"
  "strings"
  "sync"
- "time"
 
  "github.com/pion/stun/v4"
+ pionturn "github.com/pion/turn/v5"
  "github.com/pion/webrtc/v4"
 )
 
 const turnPort=3478
 const relayMin=49160
 const relayMax=49179
-const coturnImage="coturn/coturn:4.7.0"
+const turnRealm="ghost-room"
 
 type relayCredentials struct {
  URLs []string
@@ -38,21 +35,46 @@ func(r relayCredentials)validate()error{
  for _,u:=range r.URLs{if !strings.HasPrefix(u,"turn:"){return errors.New("invalid TURN URL")}}
  return nil
 }
+
 type hostTURN struct{
  local,remote relayCredentials
- cmd *exec.Cmd
- done chan struct{}
- cleanup func()
+ server *pionturn.Server
  once sync.Once
 }
-func(t *hostTURN)Close(){t.once.Do(func(){
- if t.cleanup!=nil{t.cleanup()}
- if t.cmd!=nil && t.cmd.Process!=nil{_ = t.cmd.Process.Kill()}
- select{case <-t.done:case <-time.After(2*time.Second):}
-})}
+
+func(t *hostTURN)Close(){t.once.Do(func(){_ = t.server.Close()})}
 func randomHex(n int)(string,error){b:=make([]byte,n);_,err:=rand.Read(b);return hex.EncodeToString(b),err}
 
-func publicAddress(stunURLs string)(net.IP,net.IP,error){
+// UDP relay allocations are constrained to the advertised firewall range.
+// TURN clients may use UDP or TCP transport, but arbitrary TCP relaying is disabled.
+type boundedRelay struct{ *pionturn.RelayAddressGeneratorPortRange }
+func(r *boundedRelay)AllocatePacketConn(c pionturn.AllocateListenerConfig)(net.PacketConn,net.Addr,error){
+ if c.RequestedPort!=0&&(c.RequestedPort<relayMin||c.RequestedPort>relayMax){return nil,nil,errors.New("relay port outside allowed range")}
+ return r.RelayAddressGeneratorPortRange.AllocatePacketConn(c)
+}
+func(r *boundedRelay)AllocateListener(pionturn.AllocateListenerConfig)(net.Listener,net.Addr,error){
+ return nil,nil,errors.New("TCP relay allocations disabled")
+}
+func(r *boundedRelay)AllocateConn(pionturn.AllocateConnConfig)(net.Conn,error){
+ return nil,errors.New("TCP relay allocations disabled")
+}
+
+func relayPermission(local,public,peer net.IP)bool{
+ ip:=peer.To4()
+ if ip==nil{return false}
+ // The hosting interface is needed for the host's own ICE checks. Do not
+ // expose the rest of its private network to clients.
+ if ip.Equal(local)||ip.Equal(public){return true}
+ if !ip.IsGlobalUnicast()||ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast(){return false}
+ // Additional non-public, shared, benchmarking and special-use IPv4 ranges.
+ if ip[0]==0||ip[0]>=224||
+  (ip[0]==100&&ip[1]>=64&&ip[1]<=127)||
+  (ip[0]==198&&(ip[1]==18||ip[1]==19))||
+  (ip[0]==192&&ip[1]==0&&ip[2]==0){return false}
+ return true
+}
+
+func publicAddress(ctx context.Context,stunURLs string)(net.IP,net.IP,error){
  override:=strings.TrimSpace(os.Getenv("GHOST_TURN_PUBLIC_IP"))
  // Route discovery uses the STUN destination, not a guessed interface.
  server:=""
@@ -63,16 +85,17 @@ func publicAddress(stunURLs string)(net.IP,net.IP,error){
   if override==""{return nil,nil,errors.New("no STUN endpoint or explicit public relay IP")}
   server=net.JoinHostPort(override,"3478")
  }
- addr,err:=net.ResolveUDPAddr("udp4",server);if err!=nil{return nil,nil,err}
- conn,err:=net.DialUDP("udp4",nil,addr);if err!=nil{return nil,nil,err}
+ conn,err:=(&net.Dialer{}).DialContext(ctx,"udp4",server);if err!=nil{return nil,nil,err}
  local:=conn.LocalAddr().(*net.UDPAddr).IP
  conn.Close()
  if override!=""{
   ip:=net.ParseIP(override).To4();if ip==nil{return nil,nil,errors.New("relay public address must be IPv4")}
   return local,ip,nil
  }
- client,err:=stun.Dial("udp4",server);if err!=nil{return nil,nil,err}
+ wire,err:=(&net.Dialer{}).DialContext(ctx,"udp4",server);if err!=nil{return nil,nil,err}
+ client,err:=stun.NewClient(wire);if err!=nil{wire.Close();return nil,nil,err}
  defer client.Close()
+ stop:=context.AfterFunc(ctx,func(){_ = wire.Close()});defer stop()
  var mapped stun.XORMappedAddress
  var responseErr error
  err=client.Do(stun.MustBuild(stun.TransactionID,stun.BindingRequest),func(e stun.Event){
@@ -83,58 +106,54 @@ func publicAddress(stunURLs string)(net.IP,net.IP,error){
  if mapped.IP.To4()==nil{return nil,nil,errors.New("STUN returned no IPv4 mapping")}
  return local,mapped.IP.To4(),nil
 }
-func relayURLs(ip string)[]string{
- address:=net.JoinHostPort(ip,strconv.Itoa(turnPort))
+func relayURLs(ip string,port int)[]string{
+ address:=net.JoinHostPort(ip,strconv.Itoa(port))
  return []string{"turn:"+address+"?transport=udp","turn:"+address+"?transport=tcp"}
 }
+
+// The room's relay is part of Ghost's worker process. No external service,
+// container, executable or installation is needed.
 func startHostTURN(ctx context.Context, stunURLs string)(*hostTURN,error){
  mode:=strings.ToLower(strings.TrimSpace(os.Getenv("GHOST_TURN_MODE")))
- if mode=="off"{return nil,nil}
- binary,nativeErr:=exec.LookPath("turnserver")
- docker,dockerErr:=exec.LookPath("docker")
- if mode==""||mode=="auto"{
-  if nativeErr==nil&&runtime.GOOS!="windows"{mode="native"}else if dockerErr==nil{mode="docker"}else{return nil,errors.New("install coturn or Docker on the host")}
+ switch mode{
+ case "off":return nil,nil
+ case "", "auto", "embedded":
+ default:return nil,errors.New("GHOST_TURN_MODE must be auto, embedded or off")
  }
- if mode!="native"&&mode!="docker"{return nil,errors.New("GHOST_TURN_MODE must be auto, native, docker or off")}
- if mode=="native"&&nativeErr!=nil{return nil,nativeErr}
- if mode=="docker"&&dockerErr!=nil{return nil,dockerErr}
- local,public,err:=publicAddress(stunURLs);if err!=nil{return nil,fmt.Errorf("TURN public IP discovery: %w",err)}
+ local,public,err:=publicAddress(ctx,stunURLs)
+ if err!=nil{return nil,fmt.Errorf("TURN public IP discovery: %w",err)}
+ return listenHostTURN(ctx,local,public,turnPort)
+}
+
+func listenHostTURN(ctx context.Context,local,public net.IP,port int)(*hostTURN,error){
+ if err:=ctx.Err();err!=nil{return nil,err}
+ if local.To4()==nil||public.To4()==nil{return nil,errors.New("host TURN currently requires IPv4")}
  user,err:=randomHex(12);if err!=nil{return nil,err}
  password,err:=randomHex(24);if err!=nil{return nil,err}
- t:=&hostTURN{done:make(chan struct{}),local:relayCredentials{URLs:relayURLs(local.String()),Username:user,Password:password},remote:relayCredentials{URLs:relayURLs(public.String()),Username:user,Password:password}}
- // Per-room long-term credentials, narrow port range and allocation limits.
- // Reject relay targets in private networks except the hosting interface.
- options:=[]string{"-n","--listening-port=3478","--min-port=49160","--max-port=49179","--realm=ghost-room","--lt-cred-mech","--user="+user+":"+password,"--no-cli","--no-tls","--no-dtls","--no-tcp-relay","--no-multicast-peers","--user-quota=4","--total-quota=8","--max-bps=262144","--denied-peer-ip=0.0.0.0-0.255.255.255","--denied-peer-ip=10.0.0.0-10.255.255.255","--denied-peer-ip=127.0.0.0-127.255.255.255","--denied-peer-ip=169.254.0.0-169.254.255.255","--denied-peer-ip=172.16.0.0-172.31.255.255","--denied-peer-ip=192.168.0.0-192.168.255.255","--denied-peer-ip=100.64.0.0-100.127.255.255","--denied-peer-ip=::1-::1","--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff","--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff","--allowed-peer-ip="+local.String()}
- if mode=="native"{
-  options=append(options,"--listening-ip="+local.String(),"--relay-ip="+local.String())
-  if !public.Equal(local){options=append(options,"--external-ip="+public.String()+"/"+local.String())}
-  // Keep credentials out of command line/process listings on native hosts.
-  f,err:=os.CreateTemp("","ghost-turn-*.conf");if err!=nil{return nil,err}
-  name:=f.Name()
-  for _,v:=range append(options[1:], "--pidfile="+name+".pid","--log-file=stdout"){if _,err=fmt.Fprintln(f,strings.TrimPrefix(v,"--"));err!=nil{f.Close();os.Remove(name);return nil,err}}
-  if err=f.Close();err!=nil{os.Remove(name);return nil,err}
-  t.cleanup=func(){_ = os.Remove(name);_ = os.Remove(name+".pid")}
-  t.cmd=exec.Command(binary,"-c",name)
- }else{
-  // Docker Desktop on Windows/macOS, or Docker Engine on Linux.
-  // Bind the fixed relay range one-to-one; external mapping must preserve ports.
-  name:="ghost-turn-"+user
-  args:=[]string{"run","--rm","--name",name,"--pull=never","-p","3478:3478/tcp","-p","3478:3478/udp","-p","49160-49179:49160-49179/udp",coturnImage}
-  options=append(options,"--external-ip="+public.String())
-  args=append(args,options...)
-  t.cmd=exec.Command(docker,args...)
-  t.cleanup=func(){c,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel();_ = exec.CommandContext(c,docker,"rm","-f",name).Run()}
- }
- t.cmd.Stdout=io.Discard;t.cmd.Stderr=io.Discard
- if err=t.cmd.Start();err!=nil{if t.cleanup!=nil{t.cleanup()};return nil,err}
- go func(){_ = t.cmd.Wait();close(t.done)}()
- // Verify that the server process stays alive and its TCP listener opens.
- deadline:=time.Now().Add(12*time.Second)
- for time.Now().Before(deadline){
-  select{case <-ctx.Done():t.Close();return nil,ctx.Err();case <-t.done:t.Close();return nil,errors.New("coturn exited; check installation, port conflict or Docker image");case <-time.After(250*time.Millisecond):}
-  c,err:=net.DialTimeout("tcp",net.JoinHostPort(local.String(),"3478"),300*time.Millisecond)
-  if err==nil{c.Close();return t,nil}
- }
- t.Close()
- return nil,errors.New("coturn listener did not start")
+ address:=net.JoinHostPort(local.String(),strconv.Itoa(port))
+ udp,err:=net.ListenPacket("udp4",address)
+ if err!=nil{return nil,fmt.Errorf("TURN UDP listener: %w",err)}
+ port=udp.LocalAddr().(*net.UDPAddr).Port
+ tcp,err:=net.Listen("tcp4",net.JoinHostPort(local.String(),strconv.Itoa(port)))
+ if err!=nil{udp.Close();return nil,fmt.Errorf("TURN TCP listener: %w",err)}
+ gen:=func()*boundedRelay{return &boundedRelay{&pionturn.RelayAddressGeneratorPortRange{
+  RelayAddress:public,Address:local.String(),MinPort:relayMin,MaxPort:relayMax,MaxRetries:40,
+ }}}
+ permission:=func(_ net.Addr,ip net.IP)bool{return relayPermission(local,public,ip)}
+ key:=pionturn.GenerateAuthKey(user,turnRealm,password)
+ server,err:=pionturn.NewServer(pionturn.ServerConfig{
+  Realm:turnRealm,
+  AuthHandler:func(r *pionturn.RequestAttributes)(string,[]byte,bool){
+   if r.Username!=user||r.Realm!=turnRealm{return "",nil,false}
+   return user,key,true
+  },
+  PacketConnConfigs:[]pionturn.PacketConnConfig{{PacketConn:udp,RelayAddressGenerator:gen(),PermissionHandler:permission}},
+  ListenerConfigs:[]pionturn.ListenerConfig{{Listener:tcp,RelayAddressGenerator:gen(),PermissionHandler:permission}},
+ })
+ if err!=nil{udp.Close();tcp.Close();return nil,err}
+ return &hostTURN{
+  server:server,
+  local:relayCredentials{URLs:relayURLs(local.String(),port),Username:user,Password:password},
+  remote:relayCredentials{URLs:relayURLs(public.String(),port),Username:user,Password:password},
+ },nil
 }

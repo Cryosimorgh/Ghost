@@ -20,23 +20,15 @@ To change it, edit the address and click Save / Edit while disconnected. The TUI
 3. ICE discovers addresses and tries direct paths, with TURN as a fallback when available.
 4. Share room codes privately: they are random 128-bit secrets that authenticate encrypted signaling. Messages travel over DTLS/SCTP, not through the discovery directory.
 
-## Host-operated TURN (coturn)
+## Host-operated TURN (embedded Pion)
 
-Ghost attempts to start [coturn](https://github.com/coturn/coturn) on the **hosting** computer for each room. Joiners do not install or run a TURN server. The host creates random per-room credentials, publishes them only within the encrypted offer, and stops its coturn instance on normal disconnect. Both peers need this release because the encrypted offer now carries relay information.
+Ghost starts an authenticated [Pion TURN](https://github.com/pion/turn) relay on the hosting computer for each room. Windows, Linux and macOS use the same pure Go implementation. No Docker, WSL, coturn, separate TURN process or installation is required. Joiners receive the relay credentials inside the encrypted room offer. ICE prefers direct paths when available. Disconnecting closes the room's TURN listener and allocations.
 
-Install one supported backend on the host:
-- Linux: install coturn from the distribution package manager (e.g. sudo apt install coturn). Stop any system coturn instance that occupies the same ports before hosting.
-- macOS: install coturn (e.g. brew install coturn), or use Docker.
-- Windows: install and start Docker Desktop in Linux-container mode, then run `docker pull coturn/coturn:4.7.0`.
-- Docker on Linux/macOS is also supported. Pull the same image before starting Ghost.
+GHOST_TURN_MODE defaults to auto (try embedded TURN, fall back to direct ICE on setup failure); use embedded to require successful relay startup, or off to disable TURN. GHOST_ICE_RELAY_ONLY=1 forces TURN for diagnostics. The host uses STUN to discover its public IPv4 address; GHOST_TURN_PUBLIC_IP can override it. GHOST_STUN selects STUN URLs (empty disables STUN).
 
-Mode defaults to automatic: use native turnserver if available, otherwise Docker, otherwise report a warning and attempt direct ICE. Set GHOST_TURN_MODE=native or docker to require that backend, or off to disable relay. Native process credentials are kept in a temporary private config file; Docker users with access to the daemon can inspect container settings. Do not share the room code publicly.
+For public access, allow TCP/UDP 3478 and UDP 49160–49179 through the hosting computer's firewall. Behind a router, forward the same ports one-to-one to the host. The TURN listener supports UDP and TCP client transport; relay allocations are UDP only. The relay uses per-room credentials and a bounded port range; other private network destinations are denied. WebRTC payloads remain DTLS encrypted.
 
-Ghost discovers the host's IPv4 public address with STUN. Override it if necessary via GHOST_TURN_PUBLIC_IP (IPv4). STUN defaults to a public Google STUN service; set GHOST_STUN to your own comma-separated STUN URLs, or empty to disable. For a host with NAT, forward these ports **one-to-one** from the public address to the host:
-- TCP and UDP 3478 (TURN).
-- UDP 49160–49179 (relay allocations).
-
-Allow these same ports in the host firewall. No fixed inbound TCP chat port is required. TURN uses UDP relay allocations, supports UDP/TCP client transport, and is authenticated; it is not TURN-over-TLS. The WebRTC payload remains DTLS encrypted. A host behind CGNAT or a restrictive VPN may be unable to provide a public relay. A publicly reachable TURN endpoint or appropriate NAT mapping is still necessary. Docker Desktop/WSL network mappings and real WAN behavior must be tested on the host. If Ghost or Docker is forcibly killed, a container may need manual cleanup: `docker ps --filter name=ghost-turn-`, then `docker rm -f CONTAINER_NAME`.
+A host behind CGNAT, a restrictive VPN, or a NAT without suitable port mappings may not be publicly reachable. NAT hairpin behavior and real WAN connectivity still require testing. Embedded TURN does not eliminate these network constraints.
 
 ## Build
 

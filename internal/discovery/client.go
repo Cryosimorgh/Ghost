@@ -238,7 +238,8 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
  if cfg.Host=="" {
   value:=settings.Effective()
   if value=="" { var err error;value,err=settings.Prompt(in,diagnostics);if err!=nil{return err} }
-  h,p,err:=settings.Parse(value);if err!=nil{return err};cfg.Host=h;cfg.Port=p
+  h,p,err:=settings.Parse(value);if err!=nil{return err};cfg.Host=h
+  explicitPort:=false;flags.Visit(func(f *flag.Flag){if f.Name=="port"{explicitPort=true}});if !explicitPort{cfg.Port=p}
  }
  cfg.TLS = cfg.TLS && !plain
 	command := flags.Arg(0)

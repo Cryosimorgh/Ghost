@@ -113,15 +113,13 @@ func relayURLs(ip string,port int)[]string{
 
 // The room's relay is part of Ghost's worker process. No external service,
 // container, executable or installation is needed.
-func startHostTURN(ctx context.Context, stunURLs string)(*hostTURN,error){
+func startHostTURN(ctx context.Context, local,public net.IP)(*hostTURN,error){
  mode:=strings.ToLower(strings.TrimSpace(os.Getenv("GHOST_TURN_MODE")))
  switch mode{
  case "off":return nil,nil
  case "", "auto", "embedded":
  default:return nil,errors.New("GHOST_TURN_MODE must be auto, embedded or off")
  }
- local,public,err:=publicAddress(ctx,stunURLs)
- if err!=nil{return nil,fmt.Errorf("TURN public IP discovery: %w",err)}
  return listenHostTURN(ctx,local,public,turnPort)
 }
 

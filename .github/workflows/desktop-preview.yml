@@ -135,7 +135,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: v1.6.0-preview.7
+      RELEASE_TAG: v1.6.0-preview.8
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -150,5 +150,5 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists.'
           else
-            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.7 — Embedded TURN' --prerelease --notes 'Standalone desktop/TUI/CLI with configurable TLS discovery and embedded Pion TURN. No external TURN executable required. Direct ICE remains available. Public reachability and physical desktop tests remain necessary.'
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.8 — Direct peer signaling' --prerelease --notes 'Discovery performs one host registration and one joiner lookup; SDP and TURN credentials are exchanged directly between peers. Host TCP signaling port 8788. Embedded TURN and standalone frontends. Public reachability and physical desktop tests remain necessary.'
           fi

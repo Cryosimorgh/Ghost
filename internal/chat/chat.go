@@ -1,4 +1,4 @@
-// Package chat implements WebRTC DataChannels and encrypted rendezvous signaling.
+// Package chat implements direct peer signaling and WebRTC DataChannels.
 package chat
 
 import (
@@ -9,16 +9,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
-	"compress/gzip"
-	"bytes"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"crypto/tls"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 	"sync"
@@ -76,12 +73,6 @@ func (d Directory) request(args ...string) (directoryReply, error) {
 	}, nil
 }
 
-type signalStore interface {
-	set(key, value string) error
-	get(key string) (string, bool, error)
-	remove(key string) error
-}
-
 func (d Directory) set(key, value string) error {
 	r, err := d.request("set", key, value)
 	if err != nil { return err }
@@ -102,12 +93,8 @@ func (d Directory) remove(key string) error {
 	return err
 }
 
-const chunkSize = 112
-const maxChunks = 128
-const maxSDP = 64*1024
-
 // A random 128-bit room code is a shared secret, not an IP address.
-// The directory sees opaque lookup keys and encrypted signaling records.
+// The directory sees one opaque lookup key and encrypted endpoint record.
 type roomSecret struct {
 	code string
 	key [32]byte
@@ -132,90 +119,6 @@ func (r roomSecret) aead() (cipher.AEAD,error) {
 	if err!=nil {return nil,err}
 	return cipher.NewGCM(block)
 }
-func (r roomSecret) seal(role, sdp string) (string,error) {
-	var compressed bytes.Buffer
-	w:=gzip.NewWriter(&compressed)
-	if _,err:=w.Write([]byte(sdp));err!=nil {return "",err}
-	if err:=w.Close();err!=nil {return "",err}
-	a,err:=r.aead();if err!=nil {return "",err}
-	nonce:=make([]byte,a.NonceSize())
-	if _,err=rand.Read(nonce);err!=nil {return "",err}
-	ciphertext:=a.Seal(nonce,nonce,compressed.Bytes(),[]byte(role))
-	return base64.RawURLEncoding.EncodeToString(ciphertext),nil
-}
-func (r roomSecret) open(role, value string) (string,error) {
-	if len(value)>maxChunks*chunkSize {return "",errors.New("signaling record too large")}
-	b,err:=base64.RawURLEncoding.DecodeString(value)
-	if err!=nil {return "",err}
-	a,err:=r.aead();if err!=nil {return "",err}
-	if len(b)<a.NonceSize()+a.Overhead() {return "",errors.New("truncated signaling record")}
-	clear,err:=a.Open(nil,b[:a.NonceSize()],b[a.NonceSize():],[]byte(role))
-	if err!=nil {return "",errors.New("signaling authentication failed; check room code")}
-	reader,err:=gzip.NewReader(bytes.NewReader(clear));if err!=nil {return "",err}
-	defer reader.Close()
-	decoded,err:=io.ReadAll(io.LimitReader(reader,maxSDP+1))
-	if err!=nil {return "",err}
-	if len(decoded)>maxSDP {return "",errors.New("SDP too large")}
-	return string(decoded),nil
-}
-
-// Publish a single encrypted record where supported. Fall back to bounded
-// ASCII chunks if the existing server explicitly rejects a large value.
-// The manifest is published last, so readers never see partial writes.
-func publishSignal(store signalStore, room roomSecret, role,sdp string) ([]string,error) {
-	value,err:=room.seal(role,sdp);if err!=nil {return nil,err}
-	if len(value)>maxChunks*chunkSize {return nil,errors.New("signaling record too large")}
-	key:=room.name(role)
-	if err=store.set(key,"S"+value);err==nil {return []string{key},nil}
-	if !strings.Contains(strings.ToLower(err.Error()),"too long") && !strings.Contains(strings.ToLower(err.Error()),"too large") {
-		return nil,err
-	}
-	count:=(len(value)+chunkSize-1)/chunkSize
-	keys:=make([]string,0,count+1)
-	for i:=0;i<count;i++ {
-		part:=key+strconv.Itoa(i)
-		end:=min((i+1)*chunkSize,len(value))
-		if err=store.set(part,value[i*chunkSize:end]);err!=nil {return keys,fmt.Errorf("signaling chunk %d: %w",i,err)}
-		keys=append(keys,part)
-	}
-	if err=store.set(key,"C"+strconv.Itoa(count));err!=nil {return keys,err}
-	return append(keys,key),nil
-}
-func readSignal(store signalStore, room roomSecret,role string) (string,bool,error) {
-	key:=room.name(role)
-	header,found,err:=store.get(key)
-	if err!=nil || !found {return "",false,err}
-	if len(header)<2 {return "",false,errors.New("invalid signaling record")}
-	value:=header[1:]
-	switch header[0] {
-	case 'S':
-	case 'C':
-		n,err:=strconv.Atoi(value)
-		if err!=nil || n<1 || n>maxChunks {return "",false,errors.New("invalid signaling manifest")}
-		var b strings.Builder
-		for i:=0;i<n;i++ {
-			part,ok,err:=store.get(key+strconv.Itoa(i))
-			if err!=nil {return "",false,err}
-			if !ok {return "",false,nil}
-			if len(part)>chunkSize {return "",false,errors.New("oversized signaling chunk")}
-			b.WriteString(part)
-		}
-		value=b.String()
-	default:return "",false,errors.New("unknown signaling record")
-	}
-	sdp,err:=room.open(role,value)
-	return sdp,err==nil,err
-}
-func waitSignal(ctx context.Context, store signalStore, room roomSecret,role string)(string,error) {
-	for {
-		if err:=ctx.Err();err!=nil {return "",fmt.Errorf("waiting for peer signaling: %w",err)}
-		sdp,found,err:=readSignal(store,room,role)
-		if err!=nil {return "",err}
-		if found {return sdp,nil}
-		select {case <-ctx.Done():return "",fmt.Errorf("waiting for peer signaling: %w",ctx.Err());case <-time.After(2*time.Second):}
-	}
-}
-
 // WebRTC: gather ICE candidates into the SDP before exchanging it.
 // DataChannels use reliable, ordered SCTP over DTLS; ICE selects the path.
 func newPeer(stun string, relay ...webrtc.ICEServer)(*webrtc.PeerConnection,error) {
@@ -306,25 +209,56 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   }
   cancel()
  }()
- var hostedRelay *hostTURN
+
+ fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",net.JoinHostPort(d.Host,fmt.Sprint(d.Port)))
  var offer offerEnvelope
  var relays []webrtc.ICEServer
+ var signal *tls.Conn
  if host {
-  relay,err:=startHostTURN(ctx,stun)
-  if err!=nil {
-   if mode:=os.Getenv("GHOST_TURN_MODE");strings.EqualFold(mode,"embedded"){return err}
+  local,public:=bootstrapIPs(ctx,stun)
+  ln,err:=signalListener();if err!=nil{return fmt.Errorf("host signaling listener: %w",err)}
+  defer ln.Close()
+  cert,fingerprint,err:=roomCertificate();if err!=nil{return err}
+  endpoint:=endpoint{local:local,public:public,port:ln.Addr().(*net.TCPAddr).Port,fingerprint:fingerprint}
+  relay,err:=startHostTURN(ctx,local,public)
+  if err!=nil{
+   if strings.EqualFold(os.Getenv("GHOST_TURN_MODE"),"embedded"){return err}
    fmt.Fprintln(os.Stderr,"TURN unavailable; trying direct ICE:",err)
   } else if relay!=nil {
-   hostedRelay=relay
    defer relay.Close()
    offer.Relay=&relay.remote
    relays=append(relays,relay.local.ice())
    fmt.Fprintln(os.Stdout,"Embedded Pion TURN started; relay available when its ports are reachable.")
   }
+  value,err:=encodeEndpoint(room,endpoint);if err!=nil{return err}
+  key:=room.name("b")
+  if err=d.set(key,value);err!=nil{return err}
+  registered:=true
+  remove:=func(){
+   if !registered{return}
+   registered=false
+   cleanup:=d;cleanup.ctx=context.Background();cleanup.Timeout=time.Second
+   if err:=cleanup.remove(key);err!=nil{fmt.Fprintln(os.Stderr,"Room cleanup failed; server TTL will expire it:",err)}
+  }
+  defer remove()
+  fmt.Printf("Room: %s\nWaiting for peer on direct TCP signaling port %d...\n",room.code,endpoint.port)
+  signal,err=acceptPeer(ctx,ln,cert,room);if err!=nil{return fmt.Errorf("waiting for direct peer: %w",err)}
+  _=ln.Close()
+  defer signal.Close()
+  stop:=context.AfterFunc(ctx,func(){_ = signal.Close()});defer stop()
+  remove()
  } else {
-  raw,err:=waitSignal(ctx,d,room,"o");if err!=nil{return err}
-  if err=json.Unmarshal([]byte(raw),&offer);err!=nil||offer.SDP==""{return errors.New("incompatible room offer; update both peers")}
-  if offer.Relay!=nil {
+  // One directory lookup only. The joiner never publishes data.
+  value,found,err:=d.get(room.name("b"));if err!=nil{return err}
+  if !found{return errors.New("room not found or expired; ask the host for a new code")}
+  endpoint,err:=decodeEndpoint(room,value);if err!=nil{return err}
+  fmt.Fprintln(os.Stdout,"Host found; connecting directly for WebRTC signaling...")
+  signal,err=dialPeer(ctx,endpoint,room);if err!=nil{return err}
+  defer signal.Close()
+  stop:=context.AfterFunc(ctx,func(){_ = signal.Close()});defer stop()
+  if err=readFrame(signal,&offer);err!=nil{return fmt.Errorf("direct offer: %w",err)}
+  if offer.SDP==""{return errors.New("invalid direct offer")}
+  if offer.Relay!=nil{
    if err=offer.Relay.validate();err!=nil{return err}
    relays=append(relays,offer.Relay.ice())
    fmt.Fprintln(os.Stdout,"Host TURN available; ICE will try direct and relay paths.")
@@ -334,33 +268,27 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  defer pc.Close()
  session:=newChannelSession(os.Stdout)
  pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState){
-  if state==webrtc.PeerConnectionStateFailed {session.end(errors.New("ICE failed: check UDP connectivity and host TURN reachability"))}
-  if state==webrtc.PeerConnectionStateClosed {session.end(nil)}
+  if state==webrtc.PeerConnectionStateFailed{session.end(errors.New("ICE failed: check UDP connectivity and host TURN reachability"))}
+  if state==webrtc.PeerConnectionStateClosed{session.end(nil)}
  })
  pc.OnDataChannel(session.attach)
- var keys []string
- defer func(){
-  _=pc.Close()
-  if hostedRelay!=nil{hostedRelay.Close()}
-  cleanup:=d;cleanup.ctx=context.Background();cleanup.Timeout=time.Second
-  for _,key:=range keys{if err:=cleanup.remove(key);err!=nil{break}}
- }()
- if host {
+ if host{
   dc,err:=pc.CreateDataChannel("ghost-chat-v1",nil);if err!=nil{return err}
   session.attach(dc)
   desc,err:=pc.CreateOffer(nil);if err!=nil{return err}
   offer.SDP,err=gather(ctx,pc,desc);if err!=nil{return err}
-  data,err:=json.Marshal(offer);if err!=nil{return err}
-  keys,err=publishSignal(d,room,"o",string(data));if err!=nil{return err}
-  fmt.Printf("Room: %s\nWaiting for peer...\n",room.code)
-  answer,err:=waitSignal(ctx,d,room,"a");if err!=nil{return err}
+  if err=writeFrame(signal,offer);err!=nil{return fmt.Errorf("direct offer: %w",err)}
+  var answer string
+  if err=readFrame(signal,&answer);err!=nil{return fmt.Errorf("direct answer: %w",err)}
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeAnswer,SDP:answer});err!=nil{return err}
- } else {
+ }else{
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer.SDP});err!=nil{return err}
   answer,err:=pc.CreateAnswer(nil);if err!=nil{return err}
   local,err:=gather(ctx,pc,answer);if err!=nil{return err}
-  keys,err=publishSignal(d,room,"a",local);if err!=nil{return err}
+  if err=writeFrame(signal,local);err!=nil{return fmt.Errorf("direct answer: %w",err)}
  }
+ _=signal.Close()
+ fmt.Fprintln(os.Stdout,"Direct signaling complete; discovery no longer involved.")
  fmt.Fprintln(os.Stdout,"Negotiating WebRTC connection...")
  var dc *webrtc.DataChannel
  select{
@@ -410,7 +338,8 @@ func Run(args []string) error {
  if d.Host=="" {
   value:=settings.Effective()
   if value=="" {var err error;value,err=settings.Prompt(os.Stdin,os.Stderr);if err!=nil{return err}}
-  h,p,err:=settings.Parse(value);if err!=nil{return err};d.Host=h;d.Port=p
+  h,p,err:=settings.Parse(value);if err!=nil{return err};d.Host=h
+  explicitPort:=false;flags.Visit(func(f *flag.Flag){if f.Name=="port"{explicitPort=true}});if !explicitPort{d.Port=p}
  }
  if flags.NArg()!=1 || d.Timeout<=0 || wait<=0 || d.Port<1 || d.Port>65535 {return errors.New("usage: chat [flags] host | join")}
 	mode:=flags.Arg(0)

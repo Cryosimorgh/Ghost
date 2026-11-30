@@ -15,6 +15,7 @@ import threading
 import time
 
 records = {}
+operations = []
 lock = threading.Lock()
 
 class Directory(socketserver.StreamRequestHandler):
@@ -23,6 +24,7 @@ class Directory(socketserver.StreamRequestHandler):
             request = json.loads(line)
             key = request["key"]
             with lock:
+                operations.append((request["op"], key))
                 if request["op"] == "set":
                     value = request["value"]
                     if len(value) > 128:
@@ -98,7 +100,7 @@ def main():
         thread.start()
         env = dict(os.environ, GHOST_DISCOVERY_HOST="127.0.0.1",
                    GHOST_DISCOVERY_PORT=str(server.server_address[1]),
-                   GHOST_DISCOVERY_PLAIN="true", GHOST_STUN="", GHOST_TURN_MODE="off")
+                   GHOST_DISCOVERY_PLAIN="true", GHOST_STUN="", GHOST_TURN_MODE="off", GHOST_SIGNAL_PORT="0")
         peers = []
         try:
             a = Peer(binary, env)
@@ -119,7 +121,11 @@ def main():
             a.type(b"\x04")
             for peer in peers:
                 wait(peers, peer, b"Disconnected")
-            print("PASS: room code, WebRTC connection, two-way TUI messages and disconnect")
+            with lock:
+                assert [op for op, _ in operations] == ["set", "get", "delete"], operations
+                assert len({key for _, key in operations}) == 1, operations
+                assert not records, records
+            print("PASS: exactly one SET, one GET, one DELETE; direct signaling and two-way WebRTC chat")
         finally:
             for peer in peers:
                 peer.close()

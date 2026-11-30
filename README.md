@@ -15,14 +15,18 @@ To change it, edit the address and click Save / Edit while disconnected. The TUI
 
 ## Chat
 
-1. Host clicks Host and copies the generated room code.
-2. Joiner enters only that room code.
-3. ICE discovers addresses and tries direct paths, with TURN as a fallback when available.
-4. Share room codes privately: they are random 128-bit secrets that authenticate encrypted signaling. Messages travel over DTLS/SCTP, not through the discovery directory.
+1. Host opens a temporary TCP signaling listener (default 8788), generates an authenticated room code, and publishes one compact encrypted endpoint record to the directory.
+2. Joiner enters only the room code and performs exactly one GET to resolve the host's LAN/public IPv4 addresses and signaling port.
+3. The peers authenticate a direct TLS 1.3 connection using the room secret and the host's ephemeral certificate fingerprint. All WebRTC offers/answers, ICE candidates and TURN credentials are exchanged on that connection, never through discovery.
+4. Host deletes the directory record and closes its signaling listener after authenticating the joiner. After SDP exchange, the direct TLS connection closes too. Chat messages travel exclusively over the WebRTC DataChannel (direct or host TURN).
+
+The directory receives only one SET, one GET and one DELETE per successful room. No polling, chunks, SDP, TURN credentials or message relay. Both peers must use this protocol version. An expired or unavailable room requires a new code. Keep room codes private.
+
+The host must allow TCP 8788 through its firewall and forward it on its router for internet connections. This bootstrap is deliberately direct and cannot be replaced by an unreachable host TURN server. GHOST_SIGNAL_PORT overrides the listener port (0 selects a local ephemeral port for testing). No separate IP exchange is required. The current bootstrap uses IPv4; CGNAT may prevent reaching the host.
 
 ## Host-operated TURN (embedded Pion)
 
-Ghost starts an authenticated [Pion TURN](https://github.com/pion/turn) relay on the hosting computer for each room. Windows, Linux and macOS use the same pure Go implementation. No Docker, WSL, coturn, separate TURN process or installation is required. Joiners receive the relay credentials inside the encrypted room offer. ICE prefers direct paths when available. Disconnecting closes the room's TURN listener and allocations.
+Ghost starts an authenticated [Pion TURN](https://github.com/pion/turn) relay on the hosting computer for each room. Windows, Linux and macOS use the same pure Go implementation. No Docker, WSL, coturn, separate TURN process or installation is required. Joiners receive relay credentials directly from the host over the authenticated TLS signaling connection. ICE prefers direct paths when available. Disconnecting closes the room's TURN listener and allocations.
 
 GHOST_TURN_MODE defaults to auto (try embedded TURN, fall back to direct ICE on setup failure); use embedded to require successful relay startup, or off to disable TURN. GHOST_ICE_RELAY_ONLY=1 forces TURN for diagnostics. The host uses STUN to discover its public IPv4 address; GHOST_TURN_PUBLIC_IP can override it. GHOST_STUN selects STUN URLs (empty disables STUN).
 

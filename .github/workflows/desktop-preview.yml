@@ -1,0 +1,204 @@
+name: Ghost desktop preview release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ghost-desktop-preview-release
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+            artifact: Ghost-GUI-Windows-x64.zip
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            artifact: Ghost-GUI-Linux-x64.tar.gz
+          - os: linux
+            arch: arm64
+            runner: ubuntu-latest
+            artifact: Ghost-GUI-Linux-arm64.tar.gz
+          - os: darwin
+            arch: amd64
+            runner: ubuntu-latest
+            artifact: Ghost-TUI-macOS-x64.tar.gz
+          - os: darwin
+            arch: arm64
+            runner: ubuntu-latest
+            artifact: Ghost-TUI-macOS-arm64.tar.gz
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Resolve pinned Go dependencies
+        run: go mod tidy
+      - name: Linux smoke tests
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        run: go test ./...
+      - name: Host coturn relay smoke test
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y coturn
+          sudo systemctl stop coturn || true
+          export GHOST_TEST_RELAY_IP="$(ip -4 route get 1.1.1.1 | sed -n 's/.*src \([^ ]*\).*/\1/p' | head -1)"
+          test -n "$GHOST_TEST_RELAY_IP"
+          go test -v ./internal/chat -run TestHostCoturnRelay -count=1 -timeout=90s
+      - name: Windows TUI unit tests
+        if: matrix.os == 'windows'
+        run: go test ./cmd/tui
+      - name: Build Linux
+        if: matrix.os == 'linux'
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          ASSET: ${{ matrix.artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -trimpath -ldflags '-s -w' -o dist/discovery ./cmd/discovery
+          go build -trimpath -ldflags '-s -w' -o dist/chat ./cmd/chat
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost ./cmd/ghost
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-TUI ./cmd/tui
+          cp README.md dist/
+          tar -czf "$ASSET" -C dist .
+      - name: Linux TUI end-to-end smoke test
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          isolated=$(mktemp -d)
+          cp dist/Ghost-TUI "$isolated/"
+          python3 tests/tui_smoke.py "$isolated/Ghost-TUI"
+          mkdir "$isolated/gui"
+          cp dist/Ghost "$isolated/gui/"
+          "$isolated/gui/Ghost" --internal-chat-worker -help 2>&1 | grep -q 'discovery host'
+      - name: Build macOS TUI
+        if: matrix.os == 'darwin'
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          ASSET: ${{ matrix.artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -trimpath -ldflags '-s -w' -o dist/discovery ./cmd/discovery
+          go build -trimpath -ldflags '-s -w' -o dist/chat ./cmd/chat
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-TUI ./cmd/tui
+          cp README.md dist/
+          tar -czf "$ASSET" -C dist .
+      - name: Build Windows
+        if: matrix.os == 'windows'
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          ASSET: ${{ matrix.artifact }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          go build -trimpath -ldflags '-s -w' -o dist/discovery.exe ./cmd/discovery
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags '-s -w' -o dist/chat.exe ./cmd/chat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags '-s -w -H windowsgui' -o dist/Ghost.exe ./cmd/ghost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-TUI.exe ./cmd/tui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $isolated = Join-Path $env:RUNNER_TEMP 'ghost-standalone'
+          New-Item -ItemType Directory -Force $isolated | Out-Null
+          Copy-Item dist/Ghost.exe $isolated
+          Copy-Item dist/Ghost-TUI.exe $isolated
+          foreach ($binary in @('Ghost.exe','Ghost-TUI.exe')) {
+            $output = Join-Path $isolated "$binary.stderr"
+            $p = Start-Process -FilePath (Join-Path $isolated $binary) -ArgumentList '--internal-chat-worker','-help' -RedirectStandardError $output -PassThru -Wait
+            if ($p.ExitCode -ne 0 -or !(Select-String -Path $output -Pattern 'discovery host' -Quiet)) { throw "Embedded worker failed: $binary" }
+          }
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/* -DestinationPath $env:ASSET
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v1.6.0-preview.6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish clean root and remove obsolete history
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$GITHUB_SHA"
+          if [ -f .github/history-reset-once ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git rm .github/history-reset-once
+            go mod tidy
+            git add go.mod go.sum
+            tree="$(git write-tree)"
+            target="$(git commit-tree "$tree" -m 'Initial commit: configurable discovery and host-managed TURN')"
+            test "$(git rev-list --count "$target")" = 1
+            git push --force-with-lease="refs/heads/main:$GITHUB_SHA" origin "$target:refs/heads/main"
+            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$target"
+            echo "Clean root pushed: $target"
+            # Remove the old release assets and all tags that retain prior commits.
+            while IFS= read -r tag; do
+              [ -z "$tag" ] && continue
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+            while IFS= read -r ref; do
+              [ -z "$ref" ] && continue
+              git push origin ":$ref"
+            done < <(git ls-remote --tags --refs origin | cut -f2)
+          fi
+          cd release
+          sha256sum Ghost-GUI-* Ghost-TUI-* > SHA256SUMS.txt
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists.'
+          else
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$target" --title 'Ghost v1.6.0-preview.6 — Configurable discovery and host TURN' --prerelease --notes 'Standalone desktop/TUI/CLI. Configure your own TLS discovery endpoint on first run. Host-managed coturn relay fallback with per-room credentials. Direct WebRTC remains available. Public reachability and desktop testing remain necessary.'
+          fi
+          # Old workflow artifacts may contain obsolete embedded defaults.
+          if [ "$target" != "$GITHUB_SHA" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" --jq '.workflow_runs[].id' | while read -r id; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" || echo "Could not remove prior workflow run $id"
+              fi
+            done
+          fi

@@ -1,0 +1,11 @@
+# Local build outputs
+/*.exe
+/dist/
+/Ghost
+/chat
+/discovery
+/Ghost-GUI-*.zip
+/Ghost-GUI-*.tar.gz
+/*.test
+/Ghost-TUI
+/Ghost-TUI-*.tar.gz

@@ -237,8 +237,7 @@ func newPeerWithLog(stun string,d *diagnosticLog,relay ...webrtc.ICEServer)(*web
 			if url!="" {cfg.ICEServers=append(cfg.ICEServers,webrtc.ICEServer{URLs:[]string{url}})}
 		}
 	}
-	if d==nil{return webrtc.NewPeerConnection(cfg)}
- return webrtc.NewAPI(webrtc.WithSettingEngine(d.engine())).NewPeerConnection(cfg)
+	return webrtc.NewAPI(webrtc.WithSettingEngine(d.engine())).NewPeerConnection(cfg)
 }
 func gather(ctx context.Context, pc *webrtc.PeerConnection, desc webrtc.SessionDescription)(string,error) {
 	done:=webrtc.GatheringCompletePromise(pc)
@@ -357,7 +356,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  diag.printf("discovery endpoint=%s tls=%t timeout=%s",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)),!d.Plain,d.Timeout)
  defer d.close()
  relays,err:=configuredTURN();if err!=nil{return err}
- diag.printf("ICE configuration STUN=%s TURN-configurations=%d",stun,len(relays))
+ diag.printf("ICE configuration STUN=%s TURN-configurations=%d max-binding-requests=160 failure-timeout=45s link-local-filter=true",stun,len(relays))
  fmt.Fprintf(os.Stdout,"ICE config: STUN servers=%d TURN configurations=%d\n",countSTUN(stun),len(relays))
  pc,err:=newPeerWithLog(stun,diag,relays...);if err!=nil{return err}
  defer pc.Close()
@@ -411,7 +410,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  d.close()
  fmt.Fprintln(os.Stdout,"Negotiating WebRTC connection...")
  var dc *webrtc.DataChannel
- ticker:=time.NewTicker(5*time.Second)
+ ticker:=time.NewTicker(2*time.Second)
  for dc==nil{
   select{
   case dc=<-session.ready:

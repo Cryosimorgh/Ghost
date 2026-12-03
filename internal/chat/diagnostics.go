@@ -66,6 +66,11 @@ func (d *diagnosticLog) close(){
  if d.file!=nil{_ = d.file.Close();d.file=nil}
  d.console=nil
 }
+// Link-local addresses are not useful for Internet rendezvous and lack
+// portable interface scope. Preserve ordinary private LAN and VPN addresses.
+func usableICEIP(ip net.IP)bool{
+ return ip!=nil&&!ip.IsUnspecified()&&!ip.IsLinkLocalUnicast()&&!ip.IsMulticast()
+}
 func (d *diagnosticLog) engine()webrtc.SettingEngine{
  factory:=logging.NewDefaultLoggerFactory()
  factory.Writer=d
@@ -76,6 +81,11 @@ func (d *diagnosticLog) engine()webrtc.SettingEngine{
   "dtls":logging.LogLevelInfo,"sctp":logging.LogLevelInfo,
  }
  var settings webrtc.SettingEngine
+ // Keep checking long enough for a slow non-trickle offer/answer exchange.
+ settings.SetICEMaxBindingRequests(160)
+ settings.SetICETimeouts(5*time.Second,45*time.Second,2*time.Second)
+ settings.SetIPFilter(usableICEIP)
+ settings.SetRemoteIPFilter(usableICEIP)
  settings.LoggerFactory=factory
  return settings
 }

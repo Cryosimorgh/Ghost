@@ -2,6 +2,7 @@ package chat
 
 import (
  "bytes"
+ "net"
  "strings"
  "testing"
 )
@@ -21,4 +22,9 @@ func TestDiagnosticConsole(t *testing.T){
  if !strings.Contains(b.String(),"ICE check sent to peer"){t.Fatal("diagnostic missing from console")}
  if strings.Contains(b.String(),"secret"){t.Fatal("sensitive field exposed")}
  d.close()
+}
+
+func TestUsableICEIP(t *testing.T){
+ for _,s:=range []string{"169.254.247.183","fe80::1","0.0.0.0","224.0.0.1"}{if usableICEIP(net.ParseIP(s)){t.Fatalf("accepted unusable candidate %s",s)}}
+ for _,s:=range []string{"192.168.1.101","172.18.0.1","93.118.107.233","2001:4860::1"}{if !usableICEIP(net.ParseIP(s)){t.Fatalf("rejected candidate %s",s)}}
 }

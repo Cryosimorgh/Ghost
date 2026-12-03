@@ -136,7 +136,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: v1.6.0-preview.12
+      RELEASE_TAG: v1.6.0-preview.13
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -151,5 +151,5 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists.'
           else
-            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.12 — Live console ICE diagnostics' --prerelease --notes 'Standard WebRTC DataChannel with encrypted temporary discovery signaling; no fixed inbound signaling or embedded TURN listener. Optional configured TURN. Live verbose ICE trace and candidate pair counters in the application console, with a diagnostic file backup. Two default STUN providers. Live WAN acceptance remains mandatory.'
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.13 — WAN connection diagnostics and retry budget' --prerelease --notes 'Standard WebRTC DataChannel with encrypted temporary discovery signaling; no fixed inbound signaling or embedded TURN listener. Optional configured TURN. Live verbose ICE trace and candidate pair counters in the application console, with a diagnostic file backup. Two default STUN providers, link-local candidate filtering, longer ICE check budget, and distinct DNS/TCP/TLS discovery failures. Live WAN acceptance remains mandatory.'
           fi

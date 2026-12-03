@@ -44,9 +44,7 @@ func (cfg Config) connect(ctx context.Context) (net.Conn, error) {
 	defer cancel()
 	address := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	dialer := &net.Dialer{}
-	if !cfg.TLS {
-		return dialer.DialContext(ctx, "tcp", address)
-	}
+	
 	tlsConfig := &tls.Config{ServerName: cfg.ServerName, MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.Insecure}
 	if tlsConfig.ServerName == "" {
 		tlsConfig.ServerName = cfg.Host
@@ -65,7 +63,21 @@ func (cfg Config) connect(ctx context.Context) (net.Conn, error) {
 		}
 		tlsConfig.RootCAs = roots
 	}
-	return (&tls.Dialer{NetDialer: dialer, Config: tlsConfig}).DialContext(ctx, "tcp", address)
+	started:=time.Now()
+ raw,err:=dialer.DialContext(ctx,"tcp",address)
+ if err!=nil{
+  var dns *net.DNSError
+  if errors.As(err,&dns){return nil,fmt.Errorf("discovery DNS resolution failed after %s: %w",time.Since(started).Round(time.Millisecond),err)}
+  return nil,fmt.Errorf("discovery TCP connection failed after %s: %w",time.Since(started).Round(time.Millisecond),err)
+ }
+ if !cfg.TLS{return raw,nil}
+ tcpElapsed:=time.Since(started).Round(time.Millisecond)
+ conn:=tls.Client(raw,tlsConfig)
+ if err=conn.HandshakeContext(ctx);err!=nil{
+  _=raw.Close()
+  return nil,fmt.Errorf("discovery TLS handshake failed (TCP connected in %s; total %s): %w",tcpElapsed,time.Since(started).Round(time.Millisecond),err)
+ }
+ return conn,nil
 }
 
 // Wire protocol ---------------------------------------------------------------

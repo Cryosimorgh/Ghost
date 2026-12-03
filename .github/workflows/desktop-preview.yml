@@ -1,4 +1,4 @@
-name: Ghost desktop preview release
+name: Ghost desktop preview release # managed server build fix
 on:
   push:
     branches: [main]

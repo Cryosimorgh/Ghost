@@ -113,7 +113,7 @@ func(r *relay)AllocatePacketConn(c turn.AllocateListenerConfig)(net.PacketConn,n
  return r.RelayAddressGeneratorPortRange.AllocatePacketConn(c)
 }
 func(r *relay)AllocateListener(turn.AllocateListenerConfig)(net.Listener,net.Addr,error){return nil,nil,errors.New("TCP relay allocations disabled")}
-func(r *relay)AllocateConn(turn.AllocateConnConfig)(net.Conn,error){return nil,nil,errors.New("TCP relay allocations disabled")}
+func(r *relay)AllocateConn(turn.AllocateConnConfig)(net.Conn,error){return nil,errors.New("TCP relay allocations disabled")}
 func publicIPv4(ip net.IP)bool{
  a,ok:=netip.AddrFromSlice(ip);if !ok{return false};a=a.Unmap()
  if !a.Is4()||!a.IsGlobalUnicast()||a.IsPrivate()||a.IsLoopback()||a.IsLinkLocalUnicast(){return false}

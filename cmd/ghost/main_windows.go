@@ -359,9 +359,9 @@ func handleEvent(e event) {
 	case strings.HasPrefix(line, "Waiting for peer"):
 		put(app.status, "Waiting for peer — copy and share the room code.")
 		appendLog(line)
-	case strings.HasPrefix(line, "Connected directly."):
+	case strings.HasPrefix(line, "Connected."):
 		app.connected = true
-		put(app.status, "Connected directly")
+		put(app.status, "Connected")
 		appendLog("Connected. You can now send messages.")
 		refresh()
 		setFocus.Call(app.input)

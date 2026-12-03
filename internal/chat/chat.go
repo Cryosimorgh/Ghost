@@ -1,4 +1,4 @@
-// Package chat implements direct peer signaling and WebRTC DataChannels.
+// Package chat implements WebRTC DataChannels and encrypted rendezvous signaling.
 package chat
 
 import (
@@ -9,13 +9,17 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"compress/gzip"
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"crypto/tls"
 	"os"
+	"strconv"
+	"net"
+	"net/netip"
 	"strings"
 	"time"
 	"sync"
@@ -29,6 +33,7 @@ const maxMessageBytes = 4096
 
 type Directory struct {
 	ctx context.Context
+	client *discovery.Client
 	Host       string
 	Port       int
 	Plain      bool
@@ -44,42 +49,50 @@ type directoryReply struct {
 	Error   string  `json:"error"`
 }
 
-// Use the same compiled discovery implementation as the standalone CLI.
-// Each operation retains its own short-lived TLS/JSONL connection.
-func (d Directory) request(args ...string) (directoryReply, error) {
-	parent:=d.ctx;if parent==nil{parent=context.Background()}
-	ctx, cancel := context.WithTimeout(parent, 2*d.Timeout+time.Second)
-	defer cancel()
-	cfg := discovery.Config{
-		Host: d.Host, Port: d.Port, TLS: !d.Plain,
-		ServerName: d.SNI, CAFiles: d.CA, Timeout: d.Timeout,
-	}
-	client, err := discovery.OpenClient(ctx, cfg)
-	if err != nil { return directoryReply{}, err }
-	defer client.Close()
-	stop:=context.AfterFunc(ctx,func(){_ = client.Close()});defer stop()
-	req := discovery.Request{Op: args[0], Key: args[1]}
-	switch req.Op {
-	case "set":
-		req.Value = &args[2]
-	case "del":
-		req.Op = "delete"
-	}
-	reply, err := client.Execute(req)
-	if err != nil { return directoryReply{}, err }
-	return directoryReply{
-		OK: reply.OK != nil && *reply.OK, Value: reply.Value,
-		Expires: reply.Expires, Error: reply.Error,
-	}, nil
+// One TLS session is reused during signaling. Retry read-only GET once
+// after transport failure; do not blindly retry writes.
+func (d *Directory) close() {
+ if d.client!=nil{_ = d.client.Close();d.client=nil}
+}
+func (d *Directory) request(args ...string)(directoryReply,error){
+ parent:=d.ctx;if parent==nil{parent=context.Background()}
+ ctx,cancel:=context.WithTimeout(parent,2*d.Timeout+time.Second);defer cancel()
+ req:=discovery.Request{Op:args[0],Key:args[1]}
+ switch req.Op{case "set":req.Value=&args[2];case "del":req.Op="delete"}
+ attempts:=1;if req.Op=="get"{attempts=2}
+ var last error
+ for i:=0;i<attempts;i++{
+  if ctx.Err()!=nil{return directoryReply{},ctx.Err()}
+  if d.client==nil{
+   cfg:=discovery.Config{Host:d.Host,Port:d.Port,TLS:!d.Plain,ServerName:d.SNI,CAFiles:d.CA,Timeout:d.Timeout}
+   c,err:=discovery.OpenClient(ctx,cfg);if err!=nil{last=err;continue}
+   d.client=c
+  }
+  c:=d.client
+  stop:=context.AfterFunc(ctx,func(){_ = c.Close()})
+  reply,err:=c.Execute(req)
+  stopped:=stop()
+  if err!=nil||!stopped{
+   d.close();last=err;if last==nil{last=ctx.Err()};continue
+  }
+  return directoryReply{OK:reply.OK!=nil&&*reply.OK,Value:reply.Value,Expires:reply.Expires,Error:reply.Error},nil
+ }
+ return directoryReply{},last
 }
 
-func (d Directory) set(key, value string) error {
+type signalStore interface {
+	set(key, value string) error
+	get(key string) (string, bool, error)
+	remove(key string) error
+}
+
+func (d *Directory) set(key, value string) error {
 	r, err := d.request("set", key, value)
 	if err != nil { return err }
 	if !r.OK { return fmt.Errorf("registration: %s", r.Error) }
 	return nil
 }
-func (d Directory) get(key string) (string, bool, error) {
+func (d *Directory) get(key string) (string, bool, error) {
 	r, err := d.request("get", key)
 	if err != nil { return "", false, err }
 	if !r.OK {
@@ -88,13 +101,17 @@ func (d Directory) get(key string) (string, bool, error) {
 	}
 	return r.Value, true, nil
 }
-func (d Directory) remove(key string) error {
-	_, err := d.request("del", key)
-	return err
+func (d *Directory) remove(key string) error {
+	r, err := d.request("del", key)
+	if err!=nil{return err};if !r.OK{return fmt.Errorf("cleanup: %s",r.Error)};return nil
 }
 
+const chunkSize = 112
+const maxChunks = 128
+const maxSDP = 64*1024
+
 // A random 128-bit room code is a shared secret, not an IP address.
-// The directory sees one opaque lookup key and encrypted endpoint record.
+// The directory sees opaque lookup keys and encrypted signaling records.
 type roomSecret struct {
 	code string
 	key [32]byte
@@ -109,8 +126,8 @@ func makeRoom(code string) (roomSecret, error) {
 	if !strings.HasPrefix(code,"rtc-") || len(code)!=36 {return roomSecret{},errors.New("invalid WebRTC room code")}
 	b,err:=hex.DecodeString(code[4:])
 	if err!=nil {return roomSecret{},errors.New("invalid room code")}
-	key:=sha256.Sum256(append([]byte("ghost-webrtc-secret-v1:"),b...))
-	id:=sha256.Sum256(append([]byte("ghost-webrtc-lookup-v1:"),b...))
+	key:=sha256.Sum256(append([]byte("ghost-webrtc-secret-v3:"),b...))
+	id:=sha256.Sum256(append([]byte("ghost-webrtc-lookup-v3:"),b...))
 	return roomSecret{code:code,key:key,prefix:"r"+hex.EncodeToString(id[:12])},nil
 }
 func (r roomSecret) name(role string) string {return r.prefix+role}
@@ -119,11 +136,93 @@ func (r roomSecret) aead() (cipher.AEAD,error) {
 	if err!=nil {return nil,err}
 	return cipher.NewGCM(block)
 }
+func (r roomSecret) seal(role, sdp string) (string,error) {
+	var compressed bytes.Buffer
+	w:=gzip.NewWriter(&compressed)
+	if _,err:=w.Write([]byte(sdp));err!=nil {return "",err}
+	if err:=w.Close();err!=nil {return "",err}
+	a,err:=r.aead();if err!=nil {return "",err}
+	nonce:=make([]byte,a.NonceSize())
+	if _,err=rand.Read(nonce);err!=nil {return "",err}
+	ciphertext:=a.Seal(nonce,nonce,compressed.Bytes(),[]byte(role))
+	return base64.RawURLEncoding.EncodeToString(ciphertext),nil
+}
+func (r roomSecret) open(role, value string) (string,error) {
+	if len(value)>maxChunks*chunkSize {return "",errors.New("signaling record too large")}
+	b,err:=base64.RawURLEncoding.DecodeString(value)
+	if err!=nil {return "",err}
+	a,err:=r.aead();if err!=nil {return "",err}
+	if len(b)<a.NonceSize()+a.Overhead() {return "",errors.New("truncated signaling record")}
+	clear,err:=a.Open(nil,b[:a.NonceSize()],b[a.NonceSize():],[]byte(role))
+	if err!=nil {return "",errors.New("signaling authentication failed; check room code")}
+	reader,err:=gzip.NewReader(bytes.NewReader(clear));if err!=nil {return "",err}
+	defer reader.Close()
+	decoded,err:=io.ReadAll(io.LimitReader(reader,maxSDP+1))
+	if err!=nil {return "",err}
+	if len(decoded)>maxSDP {return "",errors.New("SDP too large")}
+	return string(decoded),nil
+}
+
+// Publish a single encrypted record where supported. Fall back to bounded
+// ASCII chunks if the existing server explicitly rejects a large value.
+// The manifest is published last, so readers never see partial writes.
+func publishSignal(store signalStore, room roomSecret, role,sdp string) ([]string,error) {
+	value,err:=room.seal(role,sdp);if err!=nil {return nil,err}
+	if len(value)>maxChunks*chunkSize {return nil,errors.New("signaling record too large")}
+	key:=room.name(role)
+	if len(value)+1<=128 {if err=store.set(key,"S"+value);err!=nil{return nil,err};return []string{key},nil}
+	count:=(len(value)+chunkSize-1)/chunkSize
+	keys:=make([]string,0,count+1)
+	for i:=0;i<count;i++ {
+		part:=key+strconv.Itoa(i)
+		end:=min((i+1)*chunkSize,len(value))
+		if err=store.set(part,value[i*chunkSize:end]);err!=nil {return keys,fmt.Errorf("signaling chunk %d: %w",i,err)}
+		keys=append(keys,part)
+	}
+	if err=store.set(key,"C"+strconv.Itoa(count));err!=nil {return keys,err}
+	return append(keys,key),nil
+}
+func readSignal(store signalStore, room roomSecret,role string) (string,bool,error) {
+	key:=room.name(role)
+	header,found,err:=store.get(key)
+	if err!=nil || !found {return "",false,err}
+	if len(header)<2 {return "",false,errors.New("invalid signaling record")}
+	value:=header[1:]
+	switch header[0] {
+	case 'S':
+	case 'C':
+		n,err:=strconv.Atoi(value)
+		if err!=nil || n<1 || n>maxChunks {return "",false,errors.New("invalid signaling manifest")}
+		var b strings.Builder
+		for i:=0;i<n;i++ {
+			part,ok,err:=store.get(key+strconv.Itoa(i))
+			if err!=nil {return "",false,err}
+			if !ok {return "",false,errors.New("incomplete signaling record; create a new room")}
+			if len(part)>chunkSize {return "",false,errors.New("oversized signaling chunk")}
+			b.WriteString(part)
+		}
+		value=b.String()
+	default:return "",false,errors.New("unknown signaling record")
+	}
+	sdp,err:=room.open(role,value)
+	return sdp,err==nil,err
+}
+func waitSignal(ctx context.Context, store signalStore, room roomSecret,role string)(string,error) {
+ delay:=500*time.Millisecond
+	for {
+		if err:=ctx.Err();err!=nil {return "",fmt.Errorf("waiting for peer signaling: %w",err)}
+		sdp,found,err:=readSignal(store,room,role)
+		if err!=nil {return "",err}
+		if found {return sdp,nil}
+		select {case <-ctx.Done():return "",fmt.Errorf("waiting for peer signaling: %w",ctx.Err());case <-time.After(delay):};delay=min(delay*2,4*time.Second)
+	}
+}
+
 // WebRTC: gather ICE candidates into the SDP before exchanging it.
 // DataChannels use reliable, ordered SCTP over DTLS; ICE selects the path.
 func newPeer(stun string, relay ...webrtc.ICEServer)(*webrtc.PeerConnection,error) {
 	cfg:=webrtc.Configuration{ICEServers:relay}
-	if os.Getenv("GHOST_ICE_RELAY_ONLY")=="1"{cfg.ICETransportPolicy=webrtc.ICETransportPolicyRelay}
+	if os.Getenv("GHOST_ICE_RELAY_ONLY")=="1"{if len(relay)==0{return nil,errors.New("relay-only requires configured reachable TURN")};cfg.ICETransportPolicy=webrtc.ICETransportPolicyRelay}
 	if strings.TrimSpace(stun)!="" {
 		for _,url:=range strings.Split(stun,",") {
 			url=strings.TrimSpace(url)
@@ -184,9 +283,31 @@ func (s *channelSession) chat(ctx context.Context,input io.Reader) error {
 	return <-s.ended
 }
 
-type offerEnvelope struct {
- SDP string `json:"sdp"`
- Relay *relayCredentials `json:"relay,omitempty"`
+// Optional relay infrastructure must already be reachable from both peers.
+// The base client never starts an inbound listener or a TURN server.
+func configuredTURN()([]webrtc.ICEServer,error){
+ raw:=strings.TrimSpace(os.Getenv("GHOST_TURN_URLS"))
+ if raw==""{return nil,nil}
+ user,password:=os.Getenv("GHOST_TURN_USERNAME"),os.Getenv("GHOST_TURN_PASSWORD")
+ if user==""||password==""{return nil,errors.New("TURN URLs require username and password")}
+ var urls []string
+ for _,v:=range strings.Split(raw,","){
+  v=strings.TrimSpace(v)
+  if !strings.HasPrefix(v,"turn:")&&!strings.HasPrefix(v,"turns:"){return nil,errors.New("invalid TURN URL")}
+  urls=append(urls,v)
+ }
+ return []webrtc.ICEServer{{URLs:urls,Username:user,Credential:password,CredentialType:webrtc.ICECredentialTypePassword}},nil
+}
+func publicCandidate(s string)bool{
+ ip,err:=netip.ParseAddr(s);if err!=nil{return false};ip=ip.Unmap()
+ return ip.IsGlobalUnicast()&&!ip.IsPrivate()&&!ip.IsLoopback()&&!ip.IsLinkLocalUnicast()&&!netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+}
+func selectedRoute(pc *webrtc.PeerConnection)(string,error){
+ pair,err:=pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+ if err!=nil{return "",err};if pair==nil||pair.Local==nil||pair.Remote==nil{return "",errors.New("no selected ICE candidate pair")}
+ route:="direct-local-or-private"
+ if pair.Local.Typ==webrtc.ICECandidateTypeRelay||pair.Remote.Typ==webrtc.ICECandidateTypeRelay{route="relay"}else if publicCandidate(pair.Remote.Address){route="direct-public"}
+ return fmt.Sprintf("%s local=%s remote=%s protocol=%s",route,pair.Local.Typ,pair.Remote.Typ,pair.Local.Protocol),nil
 }
 
 func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time.Duration) error {
@@ -209,86 +330,48 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   }
   cancel()
  }()
-
- fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",net.JoinHostPort(d.Host,fmt.Sprint(d.Port)))
- var offer offerEnvelope
- var relays []webrtc.ICEServer
- var signal *tls.Conn
- if host {
-  local,public:=bootstrapIPs(ctx,stun)
-  ln,err:=signalListener();if err!=nil{return fmt.Errorf("host signaling listener: %w",err)}
-  defer ln.Close()
-  cert,fingerprint,err:=roomCertificate();if err!=nil{return err}
-  endpoint:=endpoint{local:local,public:public,port:ln.Addr().(*net.TCPAddr).Port,fingerprint:fingerprint}
-  relay,err:=startHostTURN(ctx,local,public)
-  if err!=nil{
-   if strings.EqualFold(os.Getenv("GHOST_TURN_MODE"),"embedded"){return err}
-   fmt.Fprintln(os.Stderr,"TURN unavailable; trying direct ICE:",err)
-  } else if relay!=nil {
-   defer relay.Close()
-   offer.Relay=&relay.remote
-   relays=append(relays,relay.local.ice())
-   fmt.Fprintln(os.Stdout,"Embedded Pion TURN started; relay available when its ports are reachable.")
-  }
-  value,err:=encodeEndpoint(room,endpoint);if err!=nil{return err}
-  key:=room.name("b")
-  if err=d.set(key,value);err!=nil{return err}
-  registered:=true
-  remove:=func(){
-   if !registered{return}
-   registered=false
-   cleanup:=d;cleanup.ctx=context.Background();cleanup.Timeout=time.Second
-   if err:=cleanup.remove(key);err!=nil{fmt.Fprintln(os.Stderr,"Room cleanup failed; server TTL will expire it:",err)}
-  }
-  defer remove()
-  fmt.Printf("Room: %s\nWaiting for peer on direct TCP signaling port %d...\n",room.code,endpoint.port)
-  signal,err=acceptPeer(ctx,ln,cert,room);if err!=nil{return fmt.Errorf("waiting for direct peer: %w",err)}
-  _=ln.Close()
-  defer signal.Close()
-  stop:=context.AfterFunc(ctx,func(){_ = signal.Close()});defer stop()
-  remove()
- } else {
-  // One directory lookup only. The joiner never publishes data.
-  value,found,err:=d.get(room.name("b"));if err!=nil{return err}
-  if !found{return errors.New("room not found or expired; ask the host for a new code")}
-  endpoint,err:=decodeEndpoint(room,value);if err!=nil{return err}
-  fmt.Fprintln(os.Stdout,"Host found; connecting directly for WebRTC signaling...")
-  signal,err=dialPeer(ctx,endpoint,room);if err!=nil{return err}
-  defer signal.Close()
-  stop:=context.AfterFunc(ctx,func(){_ = signal.Close()});defer stop()
-  if err=readFrame(signal,&offer);err!=nil{return fmt.Errorf("direct offer: %w",err)}
-  if offer.SDP==""{return errors.New("invalid direct offer")}
-  if offer.Relay!=nil{
-   if err=offer.Relay.validate();err!=nil{return err}
-   relays=append(relays,offer.Relay.ice())
-   fmt.Fprintln(os.Stdout,"Host TURN available; ICE will try direct and relay paths.")
-  }
- }
+ fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)))
+ defer d.close()
+ relays,err:=configuredTURN();if err!=nil{return err}
  pc,err:=newPeer(stun,relays...);if err!=nil{return err}
  defer pc.Close()
  session:=newChannelSession(os.Stdout)
+ pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState){fmt.Fprintln(os.Stdout,"ICE state:",state)})
  pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState){
-  if state==webrtc.PeerConnectionStateFailed{session.end(errors.New("ICE failed: check UDP connectivity and host TURN reachability"))}
+  if state==webrtc.PeerConnectionStateFailed{session.end(errors.New("ICE failed: no usable candidate pair; restrictive NAT/UDP filtering may require reachable TURN"))}
   if state==webrtc.PeerConnectionStateClosed{session.end(nil)}
  })
  pc.OnDataChannel(session.attach)
+ var keys []string
+ cleanup:=func(){
+  d.close()
+  if len(keys)==0{return}
+  cleanupCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
+  directory:=Directory{ctx:cleanupCtx,Host:d.Host,Port:d.Port,Plain:d.Plain,CA:d.CA,SNI:d.SNI,Timeout:time.Second}
+  defer directory.close()
+  // Remove manifest first, then chunks. Server TTL handles leftovers.
+  for i:=len(keys)-1;i>=0;i--{if e:=directory.remove(keys[i]);e!=nil{fmt.Fprintln(os.Stderr,"Signaling cleanup incomplete; TTL will expire remaining records.");break}}
+  keys=nil
+ }
+ defer cleanup()
  if host{
   dc,err:=pc.CreateDataChannel("ghost-chat-v1",nil);if err!=nil{return err}
   session.attach(dc)
   desc,err:=pc.CreateOffer(nil);if err!=nil{return err}
-  offer.SDP,err=gather(ctx,pc,desc);if err!=nil{return err}
-  if err=writeFrame(signal,offer);err!=nil{return fmt.Errorf("direct offer: %w",err)}
-  var answer string
-  if err=readFrame(signal,&answer);err!=nil{return fmt.Errorf("direct answer: %w",err)}
+  local,err:=gather(ctx,pc,desc);if err!=nil{return err}
+  keys,err=publishSignal(&d,room,"o",local);if err!=nil{return fmt.Errorf("publish offer: %w",err)}
+  fmt.Printf("Room: %s\nWaiting for peer...\n",room.code)
+  answer,err:=waitSignal(ctx,&d,room,"a");if err!=nil{return fmt.Errorf("retrieve answer: %w",err)}
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeAnswer,SDP:answer});err!=nil{return err}
  }else{
-  if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer.SDP});err!=nil{return err}
+  offer,found,err:=readSignal(&d,room,"o");if err!=nil{return fmt.Errorf("retrieve offer: %w",err)}
+  if !found{return errors.New("room not found or expired; verify code and host version")}
+  if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer});err!=nil{return err}
   answer,err:=pc.CreateAnswer(nil);if err!=nil{return err}
   local,err:=gather(ctx,pc,answer);if err!=nil{return err}
-  if err=writeFrame(signal,local);err!=nil{return fmt.Errorf("direct answer: %w",err)}
+  keys,err=publishSignal(&d,room,"a",local);if err!=nil{return fmt.Errorf("publish answer: %w",err)}
  }
- _=signal.Close()
- fmt.Fprintln(os.Stdout,"Direct signaling complete; discovery no longer involved.")
+ d.close()
  fmt.Fprintln(os.Stdout,"Negotiating WebRTC connection...")
  var dc *webrtc.DataChannel
  select{
@@ -296,8 +379,11 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  case err:=<-session.ended:if err==nil{return errors.New("peer disconnected before opening channel")};return err
  case <-ctx.Done():return fmt.Errorf("ICE/DataChannel connection timed out: %w",ctx.Err())
  }
+ cleanup()
+ route,err:=selectedRoute(pc);if err!=nil{return fmt.Errorf("selected ICE route: %w",err)}
+ fmt.Fprintln(os.Stdout,"ICE route:",route)
  // The setup timeout must not end an established chat session.
- fmt.Fprintln(os.Stdout,"Connected directly. WebRTC DataChannel encrypted. Type a message and press Enter. /quit to exit.")
+ fmt.Fprintln(os.Stdout,"Connected. WebRTC DataChannel encrypted. Type a message and press Enter. /quit to exit.")
  for{
   select{
   case <-stopped:return nil

@@ -103,9 +103,9 @@ func (a *app) read(s *session, reader *os.File) {
 			a.view.Room = strings.TrimPrefix(line,"Room: ")
 		case strings.HasPrefix(line,"Waiting for peer"):
 			a.view.Status = "Waiting for peer — share the room code."
-		case strings.HasPrefix(line,"Connected directly."):
+		case strings.HasPrefix(line,"Connected."):
 			a.view.Connected = true
-			a.view.Status = "Connected directly"
+			a.view.Status = "Connected"
 		case strings.HasPrefix(line,"Peer: "):
 			if decoded,err := strconv.Unquote(strings.TrimPrefix(line,"Peer: ")); err == nil {
 				line = "Peer: "+decoded

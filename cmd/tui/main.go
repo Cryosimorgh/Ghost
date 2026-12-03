@@ -197,7 +197,7 @@ func(a *application) handleEvent(e event){
 	case strings.HasPrefix(line,"Negotiating WebRTC"):
 		a.status="Negotiating WebRTC..."
 		a.appendLog(line)
-	case strings.HasPrefix(line,"Connected directly."):
+	case strings.HasPrefix(line,"Connected."):
 		if a.active!=nil&&!a.active.stopping{
 			a.connected=true
 			a.status="Connected — encrypted WebRTC"

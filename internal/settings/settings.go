@@ -7,6 +7,7 @@ import (
  "fmt"
  "io"
  "net"
+ "net/url"
  "os"
  "path/filepath"
  "strconv"
@@ -28,6 +29,29 @@ func Parse(value string) (string, int, error) {
  return host,port,nil
 }
 
+type Endpoint struct{Host string;Port int;HTTPS bool}
+func (e Endpoint) String()string{
+ s:=net.JoinHostPort(e.Host,strconv.Itoa(e.Port));if e.HTTPS{return "https://"+s};return s
+}
+func ParseEndpoints(value string)([]Endpoint,error){
+ parts:=strings.Split(value,";");if len(parts)>4{return nil,errors.New("maximum four discovery endpoints")}
+ var out []Endpoint
+ for _,p:=range parts{
+  p=strings.TrimSpace(p)
+  secure:=strings.HasPrefix(p,"https://")
+  if secure{
+   u,err:=url.Parse(p);if err!=nil||u.User!=nil||u.RawQuery!=""||u.Fragment!=""||(u.Path!=""&&u.Path!="/"){return nil,errors.New("enter HTTPS server origin only")}
+   p=u.Host
+  }
+  h,n,err:=Parse(p);if err!=nil{return nil,err}
+  out=append(out,Endpoint{Host:h,Port:n,HTTPS:secure})
+ }
+ return out,nil
+}
+func Normalize(value string)(string,error){
+ es,err:=ParseEndpoints(value);if err!=nil{return "",err}
+ var parts []string;for _,e:=range es{parts=append(parts,e.String())};return strings.Join(parts,";"),nil
+}
 func Path() (string,error) {
  dir,err:=os.UserConfigDir();if err!=nil{return "",err}
  return filepath.Join(dir,"Ghost","discovery.txt"),nil
@@ -37,12 +61,10 @@ func Load() (string,error) {
  b,err:=os.ReadFile(p)
  if os.IsNotExist(err){return "",nil}
  if err!=nil{return "",err}
- h,n,err:=Parse(string(b));if err!=nil{return "",err}
- return net.JoinHostPort(h,strconv.Itoa(n)),nil
+ return Normalize(string(b))
 }
 func Save(value string) (string,error) {
- h,n,err:=Parse(value);if err!=nil{return "",err}
- value=net.JoinHostPort(h,strconv.Itoa(n))
+ value,err:=Normalize(value);if err!=nil{return "",err}
  p,err:=Path();if err!=nil{return "",err}
  if err=os.MkdirAll(filepath.Dir(p),0700);err!=nil{return "",err}
  f,err:=os.CreateTemp(filepath.Dir(p),".discovery-*");if err!=nil{return "",err}
@@ -63,12 +85,13 @@ func Effective() string {
  return v
 }
 func Prompt(in io.Reader,out io.Writer)(string,error){
- fmt.Fprint(out,"Discovery server (hostname[:port], TLS by default): ")
+ fmt.Fprint(out,"Discovery server (hostname:port or https://hostname; separate alternatives with semicolons): ")
  line,err:=bufio.NewReader(in).ReadString('\n')
  if err!=nil&&len(line)==0{return "",errors.New("no discovery server configured; supply -host or configure first")}
  return Save(strings.TrimSpace(line))
 }
 func Args(value string)([]string,error){
- h,p,err:=Parse(value);if err!=nil{return nil,err}
- return []string{"-host",h,"-port",strconv.Itoa(p)},nil
+ es,err:=ParseEndpoints(value);if err!=nil{return nil,err}
+ if len(es)==1&&!es[0].HTTPS{return []string{"-host",es[0].Host,"-port",strconv.Itoa(es[0].Port)},nil}
+ normalized,err:=Normalize(value);if err!=nil{return nil,err};return []string{"-endpoint",normalized},nil
 }

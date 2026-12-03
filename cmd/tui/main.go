@@ -138,8 +138,9 @@ func discoveryArgs()[]string{
 func(a *application) begin(host bool){
 	if a.active!=nil{return}
 	if a.server==""{a.editingServer=true;a.status="Enter discovery server";return}
-	args:=discoveryArgs()
-	if configured,err:=settings.Args(a.server);err==nil{args[1]=configured[1];args[3]=configured[3]}
+	args,err:=settings.Args(a.server);if err!=nil{a.status=err.Error();return}
+ args=append(args,"-timeout","10s","-wait","2m")
+ switch strings.ToLower(strings.TrimSpace(os.Getenv("GHOST_DISCOVERY_PLAIN"))){case "1","true","yes","on":args=append(args,"-plain") }
 	if host{args=append(args,"host")}else{
 		room:=strings.TrimSpace(a.room)
 		if room==""{a.status="Enter the host's room code.";return}
@@ -352,7 +353,7 @@ func runTUI()error{
 	old,err:=term.MakeRaw(int(os.Stdin.Fd()));if err!=nil{return err}
 	defer term.Restore(int(os.Stdin.Fd()),old)
 	a:=application{server:settings.Effective(),status:"Idle — host or join a room.",focus:fRoom,out:bufio.NewWriter(os.Stdout)}
-	if a.server==""{a.editingServer=true;a.status="Enter discovery server (hostname[:port]) and press Enter"}
+	if a.server==""{a.editingServer=true;a.status="Enter discovery server (hostname:port or https://host) and press Enter"}
 	a.out.WriteString("\x1b[?1049h\x1b[?25l");a.out.Flush()
 	defer func(){
 		if a.active!=nil{killProcess(a.active.cmd)}

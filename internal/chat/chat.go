@@ -35,7 +35,9 @@ type Directory struct {
 	ctx context.Context
 	client *discovery.Client
  diag *diagnosticLog
-	Host       string
+	HTTPS bool
+ endpoints []settings.Endpoint
+ Host       string
 	Port       int
 	Plain      bool
 	CA         string
@@ -67,7 +69,7 @@ func (d *Directory) request(args ...string)(result directoryReply, resultErr err
  for i:=0;i<attempts;i++{
   if ctx.Err()!=nil{return directoryReply{},ctx.Err()}
   if d.client==nil{
-   cfg:=discovery.Config{Host:d.Host,Port:d.Port,TLS:!d.Plain,ServerName:d.SNI,CAFiles:d.CA,Timeout:d.Timeout}
+   cfg:=discovery.Config{HTTPS:d.HTTPS,Host:d.Host,Port:d.Port,TLS:!d.Plain,ServerName:d.SNI,CAFiles:d.CA,Timeout:d.Timeout}
    d.diag.printf("discovery connect TLS=%t attempt=%d",cfg.TLS,i+1)
    c,err:=discovery.OpenClient(ctx,cfg);if err!=nil{last=err;continue}
    d.diag.printf("discovery transport connected")
@@ -175,7 +177,8 @@ func publishSignal(store signalStore, room roomSecret, role,sdp string) ([]strin
 	value,err:=room.seal(role,sdp);if err!=nil {return nil,err}
 	if len(value)>maxChunks*chunkSize {return nil,errors.New("signaling record too large")}
 	key:=room.name(role)
-	if len(value)+1<=128 {if err=store.set(key,"S"+value);err!=nil{return nil,err};return []string{key},nil}
+	limit:=128;if d,ok:=store.(*Directory);ok&&d.HTTPS{limit=maxChunks*chunkSize+1}
+ if len(value)+1<=limit {if err=store.set(key,"S"+value);err!=nil{return nil,err};return []string{key},nil}
 	count:=(len(value)+chunkSize-1)/chunkSize
 	keys:=make([]string,0,count+1)
 	for i:=0;i<count;i++ {
@@ -352,10 +355,38 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   }
   cancel()
  }()
- fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)))
+ var offerCached string
+ var managed discovery.ICEConfig
+ var selected bool
+ var last error
+ if len(d.endpoints)==0{d.endpoints=[]settings.Endpoint{{Host:d.Host,Port:d.Port,HTTPS:d.HTTPS}}}
+ for _,ep:=range d.endpoints{
+  d.close();d.Host,d.Port,d.HTTPS=ep.Host,ep.Port,ep.HTTPS
+  diag.printf("discovery preflight endpoint=%s",ep.String())
+  if d.HTTPS{
+   managed,last=discovery.FetchICE(ctx,discovery.Config{HTTPS:true,TLS:true,Host:d.Host,Port:d.Port,ServerName:d.SNI,CAFiles:d.CA,Timeout:d.Timeout})
+   if last!=nil{diag.printf("preflight failed: %v",last);continue}
+  }
+  if host{
+   _,_,last=d.get(room.name("p"))
+   if last!=nil{diag.printf("preflight failed: %v",last);continue}
+  }else{
+   var found bool
+   offerCached,found,last=readSignal(&d,room,"o")
+   if last!=nil||!found{if last==nil{last=errors.New("room not found on endpoint")};diag.printf("preflight failed: %v",last);continue}
+  }
+  selected=true;break
+ }
+ if !selected{return fmt.Errorf("no usable discovery endpoint: %w",last)}
+ fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",settings.Endpoint{Host:d.Host,Port:d.Port,HTTPS:d.HTTPS}.String())
  diag.printf("discovery endpoint=%s tls=%t timeout=%s",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)),!d.Plain,d.Timeout)
  defer d.close()
  relays,err:=configuredTURN();if err!=nil{return err}
+ if d.HTTPS{
+  if _,explicit:=os.LookupEnv("GHOST_STUN");!explicit{stun=strings.Join(managed.STUN,",")}
+  if len(relays)==0{relays=[]webrtc.ICEServer{{URLs:managed.TURN,Username:managed.Username,Credential:managed.Password,CredentialType:webrtc.ICECredentialTypePassword}}}
+  diag.printf("managed ICE configuration obtained; expiry=%d",managed.Expires)
+ }
  diag.printf("ICE configuration STUN=%s TURN-configurations=%d max-binding-requests=160 failure-timeout=45s link-local-filter=true",stun,len(relays))
  fmt.Fprintf(os.Stdout,"ICE config: STUN servers=%d TURN configurations=%d\n",countSTUN(stun),len(relays))
  pc,err:=newPeerWithLog(stun,diag,relays...);if err!=nil{return err}
@@ -374,7 +405,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   d.close()
   if len(keys)==0{return}
   cleanupCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
-  directory:=Directory{ctx:cleanupCtx,diag:diag,Host:d.Host,Port:d.Port,Plain:d.Plain,CA:d.CA,SNI:d.SNI,Timeout:time.Second}
+  directory:=Directory{ctx:cleanupCtx,diag:diag,HTTPS:d.HTTPS,Host:d.Host,Port:d.Port,Plain:d.Plain,CA:d.CA,SNI:d.SNI,Timeout:time.Second}
   defer directory.close()
   // Remove manifest first, then chunks. Server TTL handles leftovers.
   for i:=len(keys)-1;i>=0;i--{if e:=directory.remove(keys[i]);e!=nil{fmt.Fprintln(os.Stderr,"Signaling cleanup incomplete; TTL will expire remaining records.");break}}
@@ -395,8 +426,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   reportCandidates(os.Stdout,diag,"remote",answer)
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeAnswer,SDP:answer});err!=nil{return err}
  }else{
-  offer,found,err:=readSignal(&d,room,"o");if err!=nil{return fmt.Errorf("retrieve offer: %w",err)}
-  if !found{return errors.New("room not found or expired; verify code and host version")}
+  offer:=offerCached
   d.close()
   reportCandidates(os.Stdout,diag,"remote",offer)
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer});err!=nil{return err}
@@ -449,14 +479,15 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
 
 func Run(args []string) error {
 	var d Directory
-	var room,stun,legacyListen,legacyAdvertise string
+	var room,stun,legacyListen,legacyAdvertise,endpoint string
 	var wait time.Duration
 	flags:=flag.NewFlagSet("chat",flag.ContinueOnError)
 	var legacyDiscovery string
 	var configure bool
 	flags.BoolVar(&configure,"configure",false,"save discovery endpoint and exit")
 	flags.StringVar(&legacyDiscovery,"discovery","","deprecated; discovery is embedded")
-	flags.StringVar(&d.Host,"host","","discovery host")
+	flags.StringVar(&endpoint,"endpoint","","HTTPS origin or semicolon-separated discovery alternatives")
+ flags.StringVar(&d.Host,"host","","discovery host")
 	flags.IntVar(&d.Port,"port",443,"discovery port")
 	flags.BoolVar(&d.Plain,"plain",false,"plain discovery TCP (local tests only)")
 	flags.StringVar(&d.CA,"ca","","discovery CA PEM files")
@@ -471,11 +502,10 @@ func Run(args []string) error {
 	flags.StringVar(&legacyAdvertise,"advertise","","obsolete; WebRTC discovers addresses automatically")
 	if err:=flags.Parse(args);err!=nil {if errors.Is(err,flag.ErrHelp){return nil};return err}
 	if configure { _,err:=settings.Prompt(os.Stdin,os.Stderr);return err }
- if d.Host=="" {
-  value:=settings.Effective()
+ if endpoint!=""||d.Host=="" {
+  value:=endpoint;if value==""{value=settings.Effective()}
   if value=="" {var err error;value,err=settings.Prompt(os.Stdin,os.Stderr);if err!=nil{return err}}
-  h,p,err:=settings.Parse(value);if err!=nil{return err};d.Host=h
-  explicitPort:=false;flags.Visit(func(f *flag.Flag){if f.Name=="port"{explicitPort=true}});if !explicitPort{d.Port=p}
+  es,err:=settings.ParseEndpoints(value);if err!=nil{return err};explicitPort:=false;flags.Visit(func(f *flag.Flag){if f.Name=="port"{explicitPort=true}});if explicitPort&&len(es)==1{es[0].Port=d.Port};d.endpoints=es;d.Host=es[0].Host;d.Port=es[0].Port
  }
  if flags.NArg()!=1 || d.Timeout<=0 || wait<=0 || d.Port<1 || d.Port>65535 {return errors.New("usage: chat [flags] host | join")}
 	mode:=flags.Arg(0)

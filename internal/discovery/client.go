@@ -27,7 +27,8 @@ const maxLineBytes = 64 * 1024 // Local safety limit, not the server's advertise
 // Configuration and transport -------------------------------------------------
 
 type Config struct {
-	Host       string
+	HTTPS bool
+ Host       string
 	Port       int
 	TLS        bool
 	ServerName string
@@ -115,6 +116,7 @@ func (r Reply) check() error {
 // invalidates the connection: retrying blindly could duplicate a write or read
 // the previous operation's reply. Callers must open a fresh client instead.
 type Client struct {
+ http *httpSession
 	conn    net.Conn
 	reader  *bufio.Reader
 	timeout time.Duration
@@ -123,6 +125,7 @@ type Client struct {
 }
 
 func OpenClient(ctx context.Context, cfg Config) (*Client, error) {
+ if cfg.HTTPS{h,err:=newHTTP(cfg);if err!=nil{return nil,err};return &Client{http:h,timeout:cfg.Timeout},nil}
 	conn, err := cfg.connect(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
@@ -130,7 +133,7 @@ func OpenClient(ctx context.Context, cfg Config) (*Client, error) {
 	return &Client{conn: conn, reader: bufio.NewReaderSize(conn, maxLineBytes+1), timeout: cfg.Timeout}, nil
 }
 
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error { if c.http!=nil{c.http.close();return nil};return c.conn.Close() }
 
 func (c *Client) exchange(line []byte) ([]byte, error) {
 	c.mu.Lock()
@@ -144,12 +147,13 @@ func (c *Client) exchange(line []byte) ([]byte, error) {
 	response, err := c.exchangeLine(line)
 	if err != nil {
 		c.broken = true
-		_ = c.conn.Close()
+		_ = c.Close()
 	}
 	return response, err
 }
 
 func (c *Client) exchangeLine(line []byte) ([]byte, error) {
+ if c.http!=nil{return c.http.request("POST","/v1/discovery",line)}
 	if err := c.conn.SetDeadline(time.Now().Add(c.timeout)); err != nil {
 		return nil, err
 	}
@@ -221,11 +225,13 @@ func (c *Client) Delete(key string) (bool, error) {
 
 func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	var cfg Config
+ var endpoint string
 	var plain, jsonOutput, configure bool
 	flags := flag.NewFlagSet("discovery", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	flags.BoolVar(&configure,"configure",false,"save discovery endpoint and exit")
-	flags.StringVar(&cfg.Host, "host", "", "server hostname or IP")
+	flags.StringVar(&endpoint,"endpoint","","HTTPS discovery origin or legacy hostname:port")
+ flags.StringVar(&cfg.Host, "host", "", "server hostname or IP")
 	flags.IntVar(&cfg.Port, "port", 443, "server TCP port")
 	flags.BoolVar(&cfg.TLS, "tls", true, "enable TLS")
 	flags.BoolVar(&plain, "plain", false, "disable TLS (local development only)")
@@ -247,10 +253,10 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	if configure {
   _,err:=settings.Prompt(in,diagnostics);return err
  }
- if cfg.Host=="" {
-  value:=settings.Effective()
+ if endpoint!=""||cfg.Host=="" {
+  value:=endpoint;if value==""{value=settings.Effective()}
   if value=="" { var err error;value,err=settings.Prompt(in,diagnostics);if err!=nil{return err} }
-  h,p,err:=settings.Parse(value);if err!=nil{return err};cfg.Host=h
+  es,err:=settings.ParseEndpoints(value);if err!=nil{return err};if len(es)!=1{return errors.New("discovery CLI requires one endpoint; use -endpoint")};cfg.Host=es[0].Host;cfg.HTTPS=es[0].HTTPS;p:=es[0].Port
   explicitPort:=false;flags.Visit(func(f *flag.Flag){if f.Name=="port"{explicitPort=true}});if !explicitPort{cfg.Port=p}
  }
  cfg.TLS = cfg.TLS && !plain

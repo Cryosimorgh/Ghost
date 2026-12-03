@@ -64,6 +64,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           go build -trimpath -ldflags '-s -w' -o dist/discovery ./cmd/discovery
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-Server ./cmd/ghost-server
           go build -trimpath -ldflags '-s -w' -o dist/chat ./cmd/chat
           go build -trimpath -ldflags '-s -w' -o dist/Ghost ./cmd/ghost
           go build -trimpath -ldflags '-s -w' -o dist/Ghost-TUI ./cmd/tui
@@ -91,6 +92,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           go build -trimpath -ldflags '-s -w' -o dist/discovery ./cmd/discovery
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-Server ./cmd/ghost-server
           go build -trimpath -ldflags '-s -w' -o dist/chat ./cmd/chat
           go build -trimpath -ldflags '-s -w' -o dist/Ghost-TUI ./cmd/tui
           cp README.md tests/wan_peer.py dist/
@@ -105,6 +107,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           go build -trimpath -ldflags '-s -w' -o dist/discovery.exe ./cmd/discovery
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags '-s -w' -o dist/Ghost-Server.exe ./cmd/ghost-server
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -trimpath -ldflags '-s -w' -o dist/chat.exe ./cmd/chat
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -136,7 +140,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: v1.6.0-preview.13
+      RELEASE_TAG: v1.6.0-preview.14
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -151,5 +155,5 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists.'
           else
-            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.13 — WAN connection diagnostics and retry budget' --prerelease --notes 'Standard WebRTC DataChannel with encrypted temporary discovery signaling; no fixed inbound signaling or embedded TURN listener. Optional configured TURN. Live verbose ICE trace and candidate pair counters in the application console, with a diagnostic file backup. Two default STUN providers, link-local candidate filtering, longer ICE check budget, and distinct DNS/TCP/TLS discovery failures. Live WAN acceptance remains mandatory.'
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.14 — Managed Ghost Server and legacy compatibility' --prerelease --notes 'Standalone authenticated HTTPS discovery/STUN/TURN server bundled with clients. Legacy TLS JSONL discovery retained. Optional endpoint alternatives and temporary TURN credentials. WAN deployment and acceptance still required.'
           fi

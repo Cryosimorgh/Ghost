@@ -4,7 +4,7 @@ Standalone WebRTC peer-to-peer messaging for Windows, Linux and macOS. The optio
 
 ## First run
 
-Enter your own discovery server hostname or hostname:port, then Save / Edit in the GUI. TLS is enabled and port 443 is assumed if omitted. The service must implement the newline-delimited JSON set/get/delete protocol over TCP/TLS. No discovery hostname is embedded in Ghost.
+Enter a legacy discovery hostname:port or a managed HTTPS origin (https://hostname), then Save / Edit in the GUI. Separate up to four alternatives with semicolons; hosts select the first usable endpoint, joiners search them for the room. No migration occurs mid-room. TLS is enabled and port 443 is assumed if omitted. The service must implement the newline-delimited JSON set/get/delete protocol over TCP/TLS. No discovery hostname is embedded in Ghost.
 
 The saved endpoint lives in the OS-specific user configuration directory:
 - Windows: %APPDATA%/Ghost/discovery.txt
@@ -13,11 +13,21 @@ The saved endpoint lives in the OS-specific user configuration directory:
 
 To change it, edit the address and click Save / Edit while disconnected. The TUI prompts at first run; Ctrl+S edits the address. CLI commands `chat -configure` and `discovery -configure` update the same setting. Both peers must use the same discovery service. Environment overrides GHOST_DISCOVERY_HOST, GHOST_DISCOVERY_PORT, and GHOST_DISCOVERY_PLAIN (test-only) remain supported by the TUI. Explicit CLI -host/-port are per-run overrides.
 
+## Managed Ghost Server
+
+A standalone Go executable is bundled as Ghost-Server (Ghost-Server.exe on Windows). No Docker or external STUN provider is needed in managed mode. Deploy on a publicly reachable IPv4 server with a DNS name and trusted certificate/fullchain and private key. On the server and both clients set GHOST_SERVER_TOKEN to the same random secret (at least 32 characters; do not commit or share publicly). For example, in PowerShell set $env:GHOST_SERVER_TOKEN before launching Ghost; in Linux export GHOST_SERVER_TOKEN. The client obtains its own temporary TURN credentials from HTTPS automatically.
+
+    ./Ghost-Server -name YOUR_DNS_NAME -public-ip YOUR_PUBLIC_IPV4 -cert fullchain.pem -key privkey.pem
+
+Default server ports: HTTPS TCP 443, STUN/TURN UDP and TCP 3478, TURN TLS TCP 5349, UDP relay 49160–49259. Configure these on the **server only**; clients never need inbound port forwarding. If behind NAT, the public relay IP and forwarded ports must be accurate. The HTTPS and TURN TLS listeners require separate TCP ports (or separate IPs); use -https and -turn-tls-port to change them. TLS cert renewal requires restarting the server. The server is private to token holders, has a bounded memory directory and relay port range, and denies relaying to private or special-use IPv4 networks. TURN credentials expire after two hours; long sessions may need reconnection. No open anonymous relay.
+
+Enter https://YOUR_DNS_NAME in both clients. Keep the old endpoint as an alternative using https://YOUR_DNS_NAME;OLD_HOST:443 (or select the old endpoint alone). Legacy mode uses the original raw TLS JSONL protocol and configured STUN/TURN. Managed mode uses HTTPS GET /v1/ice and POST /v1/discovery, with a full encrypted SDP record instead of 128-byte chunks. It prefers direct ICE and includes TURN UDP/TCP/TLS candidates. It does not transport messages via discovery. Test /healthz and verify both networks can reach the actual deployment without VPN. Server reachability cannot be guaranteed by client software.
+
 ## Base P2P chat
 
 Both peers use normal Pion WebRTC ICE on automatically allocated ports, with STUN (default Google and Cloudflare STUN, configurable via GHOST_STUN). No custom TCP bootstrap, port forwarding, fixed inbound listener, SFU, or embedded TURN startup.
 
-The host creates an offer, gathers ICE candidates, and stores the encrypted SDP through the existing TLS JSONL directory. The joiner reads it once, gathers an answer, and publishes that answer. The host polls only the answer manifest with bounded backoff, then retrieves each encrypted chunk once. The 128-byte directory value limit requires chunks; each peer reuses its TLS session during setup. The directory is never a message relay. Setup records are removed on connection/exit, with server TTL as fallback. All chat messages go over the reliable ordered encrypted WebRTC DataChannel. Both peers must use this version.
+The host creates an offer, gathers ICE candidates, and stores the encrypted SDP through the existing TLS JSONL directory. The joiner reads it once, gathers an answer, and publishes that answer. The host polls only the answer manifest with bounded backoff, then retrieves each encrypted chunk once. In legacy mode the 128-byte directory value limit requires chunks; each peer reuses its TLS session during setup. The directory is never a message relay. Setup records are removed on connection/exit, with server TTL as fallback. All chat messages go over the reliable ordered encrypted WebRTC DataChannel. Both peers must use compatible signaling and have access to the same selected directory.
 
 The client logs ICE state and actual selected pair type (direct-public, direct-local-or-private, or relay). No automatic firewall modification is attempted. Some restrictive NATs and UDP-blocking networks cannot establish direct WebRTC. If needed, configure a reachable TURN service on both peers using GHOST_TURN_URLS (comma-separated turn:/turns: URLs), GHOST_TURN_USERNAME and GHOST_TURN_PASSWORD. GHOST_ICE_RELAY_ONLY=1 is an explicit relay diagnostic, not default. No third-party TURN credentials or discovery hostname are bundled.
 

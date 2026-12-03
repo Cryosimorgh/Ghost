@@ -136,7 +136,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: v1.6.0-preview.10
+      RELEASE_TAG: v1.6.0-preview.11
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -151,5 +151,5 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists.'
           else
-            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.10 — Base WebRTC P2P' --prerelease --notes 'Standard WebRTC DataChannel with encrypted temporary discovery signaling; no fixed inbound signaling or embedded TURN listener. Optional configured TURN. Local regression only; live WAN acceptance remains mandatory.'
+            gh release create "$RELEASE_TAG" Ghost-GUI-* Ghost-TUI-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Ghost v1.6.0-preview.11 — Verbose ICE diagnostics' --prerelease --notes 'Standard WebRTC DataChannel with encrypted temporary discovery signaling; no fixed inbound signaling or embedded TURN listener. Optional configured TURN. Per-attempt diagnostic file with Pion ICE trace and candidate pair counters. Two default STUN providers. Live WAN acceptance remains mandatory.'
           fi

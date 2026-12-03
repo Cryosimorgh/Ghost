@@ -34,6 +34,7 @@ const maxMessageBytes = 4096
 type Directory struct {
 	ctx context.Context
 	client *discovery.Client
+ diag *diagnosticLog
 	Host       string
 	Port       int
 	Plain      bool
@@ -54,7 +55,9 @@ type directoryReply struct {
 func (d *Directory) close() {
  if d.client!=nil{_ = d.client.Close();d.client=nil}
 }
-func (d *Directory) request(args ...string)(directoryReply,error){
+func (d *Directory) request(args ...string)(result directoryReply, resultErr error){
+ started:=time.Now()
+ defer func(){d.diag.printf("discovery op=%s ok=%t elapsed=%s result-error=%v server-error=%s",args[0],result.OK,time.Since(started).Round(time.Millisecond),resultErr,result.Error)}()
  parent:=d.ctx;if parent==nil{parent=context.Background()}
  ctx,cancel:=context.WithTimeout(parent,2*d.Timeout+time.Second);defer cancel()
  req:=discovery.Request{Op:args[0],Key:args[1]}
@@ -65,7 +68,9 @@ func (d *Directory) request(args ...string)(directoryReply,error){
   if ctx.Err()!=nil{return directoryReply{},ctx.Err()}
   if d.client==nil{
    cfg:=discovery.Config{Host:d.Host,Port:d.Port,TLS:!d.Plain,ServerName:d.SNI,CAFiles:d.CA,Timeout:d.Timeout}
+   d.diag.printf("discovery connect TLS=%t attempt=%d",cfg.TLS,i+1)
    c,err:=discovery.OpenClient(ctx,cfg);if err!=nil{last=err;continue}
+   d.diag.printf("discovery transport connected")
    d.client=c
   }
   c:=d.client
@@ -221,6 +226,9 @@ func waitSignal(ctx context.Context, store signalStore, room roomSecret,role str
 // WebRTC: gather ICE candidates into the SDP before exchanging it.
 // DataChannels use reliable, ordered SCTP over DTLS; ICE selects the path.
 func newPeer(stun string, relay ...webrtc.ICEServer)(*webrtc.PeerConnection,error) {
+ return newPeerWithLog(stun,nil,relay...)
+}
+func newPeerWithLog(stun string,d *diagnosticLog,relay ...webrtc.ICEServer)(*webrtc.PeerConnection,error) {
 	cfg:=webrtc.Configuration{ICEServers:relay}
 	if os.Getenv("GHOST_ICE_RELAY_ONLY")=="1"{if len(relay)==0{return nil,errors.New("relay-only requires configured reachable TURN")};cfg.ICETransportPolicy=webrtc.ICETransportPolicyRelay}
 	if strings.TrimSpace(stun)!="" {
@@ -229,7 +237,8 @@ func newPeer(stun string, relay ...webrtc.ICEServer)(*webrtc.PeerConnection,erro
 			if url!="" {cfg.ICEServers=append(cfg.ICEServers,webrtc.ICEServer{URLs:[]string{url}})}
 		}
 	}
-	return webrtc.NewPeerConnection(cfg)
+	if d==nil{return webrtc.NewPeerConnection(cfg)}
+ return webrtc.NewAPI(webrtc.WithSettingEngine(d.engine())).NewPeerConnection(cfg)
 }
 func gather(ctx context.Context, pc *webrtc.PeerConnection, desc webrtc.SessionDescription)(string,error) {
 	done:=webrtc.GatheringCompletePromise(pc)
@@ -310,7 +319,17 @@ func selectedRoute(pc *webrtc.PeerConnection)(string,error){
  return fmt.Sprintf("%s local=%s remote=%s protocol=%s",route,pair.Local.Typ,pair.Remote.Typ,pair.Local.Protocol),nil
 }
 
-func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time.Duration) error {
+func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time.Duration) (result error) {
+ diag,logErr:=newDiagnosticLog()
+ if logErr!=nil{fmt.Fprintln(os.Stdout,"Diagnostic log unavailable:",logErr)}else{
+  fmt.Fprintln(os.Stdout,"Diagnostic log:",diag.file.Name())
+  defer diag.close()
+ }
+ role:="join";if host{role="host"}
+ diag.printf("connection start role=%s setup-timeout=%s",role,wait)
+ diag.interfaces()
+ defer func(){diag.printf("connection end error=%v",result)}()
+ d.diag=diag
  ctx,cancel:=context.WithTimeout(context.Background(),wait)
  defer cancel()
  d.ctx=ctx
@@ -331,13 +350,18 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   cancel()
  }()
  fmt.Fprintf(os.Stdout,"Discovery endpoint: %s\n",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)))
+ diag.printf("discovery endpoint=%s tls=%t timeout=%s",net.JoinHostPort(d.Host,strconv.Itoa(d.Port)),!d.Plain,d.Timeout)
  defer d.close()
  relays,err:=configuredTURN();if err!=nil{return err}
- pc,err:=newPeer(stun,relays...);if err!=nil{return err}
+ diag.printf("ICE configuration STUN=%s TURN-configurations=%d",stun,len(relays))
+ fmt.Fprintf(os.Stdout,"ICE config: STUN servers=%d TURN configurations=%d\n",countSTUN(stun),len(relays))
+ pc,err:=newPeerWithLog(stun,diag,relays...);if err!=nil{return err}
  defer pc.Close()
  session:=newChannelSession(os.Stdout)
- pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState){fmt.Fprintln(os.Stdout,"ICE state:",state)})
+ pc.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState){diag.printf("ICE gathering state=%s",state)})
+ pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState){fmt.Fprintln(os.Stdout,"ICE state:",state);diag.printf("ICE connection state=%s",state)})
  pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState){
+  diag.printf("peer connection state=%s",state)
   if state==webrtc.PeerConnectionStateFailed{session.end(errors.New("ICE failed: no usable candidate pair; restrictive NAT/UDP filtering may require reachable TURN"))}
   if state==webrtc.PeerConnectionStateClosed{session.end(nil)}
  })
@@ -347,7 +371,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   d.close()
   if len(keys)==0{return}
   cleanupCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second);defer cancel()
-  directory:=Directory{ctx:cleanupCtx,Host:d.Host,Port:d.Port,Plain:d.Plain,CA:d.CA,SNI:d.SNI,Timeout:time.Second}
+  directory:=Directory{ctx:cleanupCtx,diag:diag,Host:d.Host,Port:d.Port,Plain:d.Plain,CA:d.CA,SNI:d.SNI,Timeout:time.Second}
   defer directory.close()
   // Remove manifest first, then chunks. Server TTL handles leftovers.
   for i:=len(keys)-1;i>=0;i--{if e:=directory.remove(keys[i]);e!=nil{fmt.Fprintln(os.Stderr,"Signaling cleanup incomplete; TTL will expire remaining records.");break}}
@@ -358,31 +382,53 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
   dc,err:=pc.CreateDataChannel("ghost-chat-v1",nil);if err!=nil{return err}
   session.attach(dc)
   desc,err:=pc.CreateOffer(nil);if err!=nil{return err}
+  diag.printf("gathering local offer")
   local,err:=gather(ctx,pc,desc);if err!=nil{return err}
+  reportCandidates(os.Stdout,diag,"local",local)
+  diag.printf("publish encrypted offer SDP bytes=%d",len(local))
   keys,err=publishSignal(&d,room,"o",local);if err!=nil{return fmt.Errorf("publish offer: %w",err)}
   fmt.Printf("Room: %s\nWaiting for peer...\n",room.code)
   answer,err:=waitSignal(ctx,&d,room,"a");if err!=nil{return fmt.Errorf("retrieve answer: %w",err)}
+  reportCandidates(os.Stdout,diag,"remote",answer)
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeAnswer,SDP:answer});err!=nil{return err}
  }else{
   offer,found,err:=readSignal(&d,room,"o");if err!=nil{return fmt.Errorf("retrieve offer: %w",err)}
   if !found{return errors.New("room not found or expired; verify code and host version")}
   d.close()
+  reportCandidates(os.Stdout,diag,"remote",offer)
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer});err!=nil{return err}
   answer,err:=pc.CreateAnswer(nil);if err!=nil{return err}
+  diag.printf("gathering local answer")
   local,err:=gather(ctx,pc,answer);if err!=nil{return err}
+  reportCandidates(os.Stdout,diag,"local",local)
+  diag.printf("publish encrypted answer SDP bytes=%d",len(local))
   keys,err=publishSignal(&d,room,"a",local);if err!=nil{return fmt.Errorf("publish answer: %w",err)}
  }
  d.close()
  fmt.Fprintln(os.Stdout,"Negotiating WebRTC connection...")
  var dc *webrtc.DataChannel
- select{
- case dc=<-session.ready:
- case err:=<-session.ended:if err==nil{return errors.New("peer disconnected before opening channel")};return err
- case <-ctx.Done():return fmt.Errorf("ICE/DataChannel connection timed out: %w",ctx.Err())
+ ticker:=time.NewTicker(5*time.Second)
+ for dc==nil{
+  select{
+  case dc=<-session.ready:
+  case err:=<-session.ended:
+   ticker.Stop()
+   reportChecks(os.Stdout,diag,pc)
+   if err==nil{return errors.New("peer disconnected before opening channel")}
+   return err
+  case <-ctx.Done():
+   ticker.Stop()
+   reportChecks(os.Stdout,diag,pc)
+   return fmt.Errorf("ICE/DataChannel connection timed out: %w",ctx.Err())
+  case <-ticker.C:reportChecks(os.Stdout,diag,pc)
+  }
  }
+ ticker.Stop()
+ reportChecks(os.Stdout,diag,pc)
  cleanup()
  route,err:=selectedRoute(pc);if err!=nil{return fmt.Errorf("selected ICE route: %w",err)}
  fmt.Fprintln(os.Stdout,"ICE route:",route)
+ diag.printf("ICE selected route: %s",route)
  // The setup timeout must not end an established chat session.
  fmt.Fprintln(os.Stdout,"Connected. WebRTC DataChannel encrypted. Type a message and press Enter. /quit to exit.")
  for{
@@ -416,7 +462,7 @@ func Run(args []string) error {
 	flags.DurationVar(&wait,"wait",2*time.Minute,"WebRTC connection setup timeout")
 	flags.StringVar(&room,"room","","room code")
 	defaultSTUN,configured:=os.LookupEnv("GHOST_STUN")
-	if !configured {defaultSTUN="stun:stun.l.google.com:19302"}
+	if !configured {defaultSTUN="stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478"}
 	flags.StringVar(&stun,"stun",defaultSTUN,"comma-separated STUN URLs; empty disables STUN")
 	flags.StringVar(&legacyListen,"listen","","obsolete; WebRTC discovers ports automatically")
 	flags.StringVar(&legacyAdvertise,"advertise","","obsolete; WebRTC discovers addresses automatically")

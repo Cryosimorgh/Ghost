@@ -15,11 +15,15 @@ To change it, edit the address and click Save / Edit while disconnected. The TUI
 
 ## Base P2P chat
 
-Both peers use normal Pion WebRTC ICE on automatically allocated ports, with STUN (default Google STUN, configurable via GHOST_STUN). No custom TCP bootstrap, port forwarding, fixed inbound listener, SFU, or embedded TURN startup.
+Both peers use normal Pion WebRTC ICE on automatically allocated ports, with STUN (default Google and Cloudflare STUN, configurable via GHOST_STUN). No custom TCP bootstrap, port forwarding, fixed inbound listener, SFU, or embedded TURN startup.
 
 The host creates an offer, gathers ICE candidates, and stores the encrypted SDP through the existing TLS JSONL directory. The joiner reads it once, gathers an answer, and publishes that answer. The host polls only the answer manifest with bounded backoff, then retrieves each encrypted chunk once. The 128-byte directory value limit requires chunks; each peer reuses its TLS session during setup. The directory is never a message relay. Setup records are removed on connection/exit, with server TTL as fallback. All chat messages go over the reliable ordered encrypted WebRTC DataChannel. Both peers must use this version.
 
 The client logs ICE state and actual selected pair type (direct-public, direct-local-or-private, or relay). No automatic firewall modification is attempted. Some restrictive NATs and UDP-blocking networks cannot establish direct WebRTC. If needed, configure a reachable TURN service on both peers using GHOST_TURN_URLS (comma-separated turn:/turns: URLs), GHOST_TURN_USERNAME and GHOST_TURN_PASSWORD. GHOST_ICE_RELAY_ONLY=1 is an explicit relay diagnostic, not default. No third-party TURN credentials or discovery hostname are bundled.
+
+## Connection diagnostics
+
+Verbose diagnostics are enabled automatically on every connection attempt. The GUI prints the full diagnostic path. Logs are saved in the Ghost configuration directory under logs (Windows: %APPDATA%/Ghost/logs, Linux: ~/.config/Ghost/logs by default, macOS: ~/Library/Application Support/Ghost/logs). Each attempt gets its own UTC-timestamped file, capped at 8 MiB. The log includes network interfaces, individual local and remote ICE candidates and ports, Pion ICE trace, candidate-pair check counters and state transitions, selected route, discovery operation outcomes and elapsed times. Chat payloads and raw SDP are not intentionally logged; sensitive protocol fields are suppressed. Logs contain network addresses; inspect before sharing. Both peers' logs are needed to diagnose WAN failure.
 
 ## Live WAN acceptance (required)
 

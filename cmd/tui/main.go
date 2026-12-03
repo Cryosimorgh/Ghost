@@ -112,7 +112,7 @@ type application struct {
 	width,height int
 }
 func(a *application) appendLog(line string){
-	if len(a.log)>=1000 {a.log=append(a.log[500:],"[Older history cleared]")}
+	if len(a.log)>=50000 {a.log=append(a.log[10000:],"[Older history cleared]")}
 	a.log=append(a.log,safeText(line))
 }
 

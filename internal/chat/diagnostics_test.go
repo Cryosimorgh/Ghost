@@ -12,3 +12,13 @@ func TestCandidateDiagnostics(t *testing.T){
  if c.Host!=2||c.Srflx!=1||c.MDNS!=1||c.IPv4!=2||c.UDP!=3{t.Fatalf("bad summary: %+v",c)}
  if strings.Contains(b.String(),"secret"){t.Fatal("credential logged")}
 }
+
+func TestDiagnosticConsole(t *testing.T){
+ var b bytes.Buffer
+ d:=&diagnosticLog{console:&b}
+ d.printf("ICE check sent to peer")
+ d.printf("password=secret")
+ if !strings.Contains(b.String(),"ICE check sent to peer"){t.Fatal("diagnostic missing from console")}
+ if strings.Contains(b.String(),"secret"){t.Fatal("sensitive field exposed")}
+ d.close()
+}

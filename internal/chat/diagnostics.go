@@ -23,6 +23,7 @@ const maxDiagnosticBytes = 8 * 1024 * 1024
 type diagnosticLog struct {
  mu sync.Mutex
  file *os.File
+ console io.Writer
  start time.Time
  bytes int
  capped bool
@@ -33,26 +34,27 @@ func newDiagnosticLog()(*diagnosticLog,error){
  if err=os.MkdirAll(dir,0700);err!=nil{return nil,err}
  f,err:=os.CreateTemp(dir,"connection-"+time.Now().UTC().Format("20060102T150405")+"-*.log")
  if err!=nil{return nil,err}
- return &diagnosticLog{file:f,start:time.Now()},nil
+ return &diagnosticLog{file:f,console:os.Stdout,start:time.Now()},nil
 }
 func (d *diagnosticLog) Write(p []byte)(int,error){
  if d==nil{return len(p),nil}
  d.mu.Lock();defer d.mu.Unlock()
- if d.file==nil{return len(p),nil}
+ if d.file==nil&&d.console==nil{return len(p),nil}
  // Suppress sensitive protocol fields even if a dependency logs them.
  lower:=strings.ToLower(string(p))
  for _,word:=range []string{"password","credential","ufrag","username","a=ice-","a=fingerprint","rtc-","authorization","message-integrity","private key"}{
   if strings.Contains(lower,word){return len(p),nil}
  }
  if d.bytes+len(p)>maxDiagnosticBytes-128{
-  if !d.capped{_,_=d.file.WriteString("\n[log limit reached; remaining trace suppressed]\n");d.capped=true}
+  if !d.capped{msg:="[Diagnostic limit reached; remaining trace suppressed]\n";if d.file!=nil{_,_=d.file.WriteString(msg)};if d.console!=nil{_,_=io.WriteString(d.console,msg)};d.capped=true}
   return len(p),nil
  }
  // Pion emits its own scope, level, source and time; prefix with UTC and
  // elapsed time so events from the two devices can be correlated.
- line:=fmt.Sprintf("%s +%s %s",time.Now().UTC().Format(time.RFC3339Nano),time.Since(d.start).Round(time.Millisecond),string(p))
- n,err:=d.file.WriteString(line);d.bytes+=n
- if err!=nil{return 0,err}
+ line:=fmt.Sprintf("[DIAG] %s +%s %s",time.Now().UTC().Format(time.RFC3339Nano),time.Since(d.start).Round(time.Millisecond),string(p))
+ d.bytes+=len(line)
+ if d.console!=nil{_,_=io.WriteString(d.console,line)}
+ if d.file!=nil{_,_=d.file.WriteString(line)}
  return len(p),nil
 }
 func (d *diagnosticLog) printf(format string,args ...any){
@@ -62,6 +64,7 @@ func (d *diagnosticLog) printf(format string,args ...any){
 func (d *diagnosticLog) close(){
  if d==nil{return};d.mu.Lock();defer d.mu.Unlock()
  if d.file!=nil{_ = d.file.Close();d.file=nil}
+ d.console=nil
 }
 func (d *diagnosticLog) engine()webrtc.SettingEngine{
  factory:=logging.NewDefaultLoggerFactory()

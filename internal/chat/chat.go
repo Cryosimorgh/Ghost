@@ -321,10 +321,14 @@ func selectedRoute(pc *webrtc.PeerConnection)(string,error){
 
 func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time.Duration) (result error) {
  diag,logErr:=newDiagnosticLog()
- if logErr!=nil{fmt.Fprintln(os.Stdout,"Diagnostic log unavailable:",logErr)}else{
-  fmt.Fprintln(os.Stdout,"Diagnostic log:",diag.file.Name())
-  defer diag.close()
+ if logErr!=nil{
+  fmt.Fprintln(os.Stdout,"Diagnostic file unavailable; console logging remains enabled:",logErr)
+  diag=&diagnosticLog{console:os.Stdout,start:time.Now()}
+ }else{
+  fmt.Fprintln(os.Stdout,"Diagnostic log (backup):",diag.file.Name())
  }
+ defer diag.close()
+ fmt.Fprintln(os.Stdout,"Verbose ICE diagnostics enabled.")
  role:="join";if host{role="host"}
  diag.printf("connection start role=%s setup-timeout=%s",role,wait)
  diag.interfaces()

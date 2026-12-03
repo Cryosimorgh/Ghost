@@ -263,7 +263,7 @@ func createUI() {
 	app.disconnect = button("Disconnect", 332, 221, 165, 34, idDisconnect)
 	app.status = label("Idle — host or join a room.", 22, 268, 705, 23)
 	app.log = control("EDIT", "", esMultiline|esAutoVscroll|esReadOnly|wsVscroll|wsTabstop, 0x200, 22, 299, 700, 231, 0)
-	sendMessage.Call(app.log, emLimitText, 1024*1024, 0)
+	sendMessage.Call(app.log, emLimitText, 16*1024*1024, 0)
 	app.input = edit("", 22, 543, 575, 33)
 	sendMessage.Call(app.input, emLimitText, 4096, 0)
 	app.send = button("Send", 607, 543, 115, 33, idSend)
@@ -291,7 +291,7 @@ func refresh() {
 	enable(app.send, ready)
 }
 func appendLog(s string) {
-	if n, _, _ := getTextLength.Call(app.log); n > 900000 {
+	if n, _, _ := getTextLength.Call(app.log); n > 12*1024*1024 {
 		put(app.log, "[Older history cleared]\r\n")
 	}
 	n, _, _ := getTextLength.Call(app.log)

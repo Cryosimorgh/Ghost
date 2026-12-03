@@ -53,8 +53,8 @@ type app struct {
 
 func (a *app) appendLocked(line string) {
 	a.view.History = append(a.view.History, line)
-	if len(a.view.History) > 500 {
-		a.view.History = append([]string(nil), a.view.History[len(a.view.History)-500:]...)
+	if len(a.view.History) > 50000 {
+		a.view.History = append([]string(nil), a.view.History[len(a.view.History)-40000:]...)
 	}
 }
 

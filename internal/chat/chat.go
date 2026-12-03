@@ -267,7 +267,7 @@ func (s *channelSession) chat(ctx context.Context,input io.Reader) error {
 	case err:=<-s.ended:if err==nil {return errors.New("peer disconnected before opening channel")};return err
 	case <-ctx.Done():return fmt.Errorf("ICE/DataChannel connection timed out: %w",ctx.Err())
 	}
-	fmt.Fprintln(s.output,"Connected directly. WebRTC DataChannel encrypted. Type a message and press Enter. /quit to exit.")
+	fmt.Fprintln(s.output,"Connected. WebRTC DataChannel encrypted. Type a message and press Enter. /quit to exit.")
 	go func(){
 		scanner:=bufio.NewScanner(input)
 		scanner.Buffer(make([]byte,1024),maxMessageBytes+2)
@@ -366,6 +366,7 @@ func connectRoom(d Directory, room roomSecret, host bool, stun string, wait time
  }else{
   offer,found,err:=readSignal(&d,room,"o");if err!=nil{return fmt.Errorf("retrieve offer: %w",err)}
   if !found{return errors.New("room not found or expired; verify code and host version")}
+  d.close()
   if err=pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer,SDP:offer});err!=nil{return err}
   answer,err:=pc.CreateAnswer(nil);if err!=nil{return err}
   local,err:=gather(ctx,pc,answer);if err!=nil{return err}

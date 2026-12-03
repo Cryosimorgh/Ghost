@@ -26,7 +26,7 @@ func TestWebRTCRoomAndFocus(t *testing.T){
 	a.handleKey(keyPrev)
 	if a.focus!=fHost{t.Fatal("Shift+Tab did not return to Host")}
 	a.active=&session{outbox:make(chan string,1)}
-	a.handleEvent(event{line:"Connected directly. WebRTC DataChannel encrypted."})
+	a.handleEvent(event{line:"Connected. WebRTC DataChannel encrypted."})
 	if !a.connected||a.focus!=fInput{t.Fatal("channel open not reflected in TUI")}
 	for _,r:=range "hello"{a.handleKey(r)}
 	a.handleKey('\n')
